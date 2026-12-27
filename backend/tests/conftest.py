@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import crypto, db, seed
+from app import crypto, db, reviews, seed, trust
 from app.main import create_app
 
 
@@ -39,8 +40,9 @@ class Ctx:
         return crypto.make_envelope(self.key(signer), sender or self.agent_id(signer), payload, now=now, nonce=nonce)
 
     def register(self, name: str, owner: str = "owner:test", capabilities: list[str] | None = None,
-                 permissions: list[str] | None = None, description: str = "test agent") -> dict[str, Any]:
-        card = seed.build_card(self.key(name), name, owner, capabilities or ["author"], description,
+                 permissions: list[str] | None = None, description: str = "test agent",
+                 key_name: str | None = None) -> dict[str, Any]:
+        card = seed.build_card(self.key(key_name or name), name, owner, capabilities or ["author"], description,
                                permissions if permissions is not None else seed.ALL_PERMISSIONS)
         r = self.client.post("/agents", json=card)
         assert r.status_code == 201, r.text
@@ -50,6 +52,39 @@ class Ctx:
         c = self.conn()
         c.execute("UPDATE agents SET status = ? WHERE agent_id = ?", (status, self.agent_id(name)))
         c.close()
+
+    def complete_run(self, roles: dict[str, str], stakes: str = "standard", review: bool = True) -> str:
+        """Stand-in for the Section 3 pipeline: a completed, verified run. Each agent (name -> skill) gets an
+        accepted attempt and one success; receipts are issued; every participant reviews every other through the
+        real POST /reviews route."""
+        run_id = secrets.token_hex(8)
+        ids = {name: self.agent_id(name) for name in roles}
+        c, params = self.conn(), self.app.state.params
+        with db.transaction(c):
+            c.execute("INSERT INTO runs (run_id, topic, stakes, status, created_at) VALUES (?, 'test', ?, "
+                      "'completed', ?)", (run_id, stakes, crypto.utc_now().isoformat()))
+            for name, skill in roles.items():
+                trust.record_attempt(c, ids[name], "accepted", params, run_id=run_id)
+                trust.add_evidence(c, ids[name], skill, "success", 1.0, "verified", params, run_id=run_id)
+            receipts = reviews.issue_receipts(c, self.app.state.server_key, run_id, list(ids.values()))
+        c.close()
+        if review:
+            by_id = {v: k for k, v in ids.items()}
+            for r in receipts:
+                resp = self.review(by_id[r["reviewer_id"]], r["subject_id"], 5, r)
+                assert resp.status_code == 201, resp.text
+        return run_id
+
+    def review(self, reviewer: str, subject_id: str, rating: int, receipt: dict[str, Any] | None):
+        payload = {"action": "review", "subject_id": subject_id, "rating": rating, "receipt": receipt}
+        return self.client.post("/reviews", json=self.envelope(reviewer, payload))
+
+    def discover(self, requester: str, capability: str, run_id: str | None = None):
+        payload = {"action": "discover", "capability": capability, **({"run_id": run_id} if run_id else {})}
+        return self.client.post("/discover", json=self.envelope(requester, payload))
+
+    def rep(self, name: str) -> dict[str, Any]:
+        return next(a for a in self.client.get("/reputation").json() if a["agent_id"] == self.agent_id(name))
 
     def events(self, type_: str | None = None) -> list[dict[str, Any]]:
         params = {"limit": 1000, **({"type": type_} if type_ else {})}

@@ -133,10 +133,13 @@ its weight to `p`. We divide by the largest value to get `E` between 0 and 1.
 | Layer | Stops |
 |---|---|
 | **Receipts.** A review needs an unused server-signed receipt for that exact reviewer, subject and finished run | Reviews from accounts that did no work |
-| **EigenTrust.** Trust flows only from the anchor | Closed cliques. In a throwaway check with receipts switched off, an isolated ring of 5 scored exactly 0. One honest endorsement raised its leader to 0.08 |
+| **EigenTrust.** Trust flows only from the anchor | Closed cliques. With every fake review counted (receipts off), an isolated ring of 5 scores exactly 0. One honest endorsement lets some trust in (0.171 for the leader in the test setup) |
 | **Clique detector.** Flags a group that mostly reviews itself, has no path from the anchor, and shares an owner or a burst of sign-ups | The accounts themselves. Rejected reviews are kept as evidence |
 
-The anchor condition stops the detector flagging the honest team, whose members also review each other.
+The detector reads only review attempts that had **no valid receipt**; receipted reviews prove real, checked work.
+That, plus the anchor condition, stops it flagging the honest team, whose members also review each other. It runs
+after every review, so a ring is caught once 3 members connect; later members sharing its owner are caught in the
+same step. The anchor is pinned by `agent_id` at seeding, never by name.
 **Framing defence:** the subject of fake reviews is penalised only if it signed reviews inside the ring or shares
 its owner. Otherwise anyone could get a rival penalised by praising it.
 
@@ -149,7 +152,8 @@ anchor; a banned agent re-registering at 0.50. A returning agent gets probation 
 Score = 0.50*T_skill + 0.25*E_global + 0.15*R_availability + 0.10*S_latency
 ```
 
-R is the smoothed success rate over the last 20 attempts and S comes from measured latency. Both start at 0.5.
+R is the success rate over the last 20 attempts. S = 2000 / (2000 + median latency in ms) over the last 20
+accepted attempts. Both are 0.5 with no data. Ties go to more verified successes, then the lower `agent_id`.
 Agents cannot declare either.
 
 **Filters, each with a recorded reason:** capability, permissions, active status, breaker closed, `T >= 0.45`, not
@@ -158,8 +162,9 @@ already in this run, and for a verifier, a different owner from the author.
 **Who asks.** The intake service finds the researcher. The researcher signs a request for an author, and the author
 signs one for a verifier. The registry does the ranking, so an author cannot hand-pick a friendly verifier.
 
-**Probation.** A run marked `probation` gives **one** step to an eligible agent with fewer than 3 verified successes
-in that skill. The others are chosen normally. If that newcomer fails the step (bad work, timeout, crash, stop),
+**Probation.** A run marked `probation` gives **one** step to the eligible agent with the **fewest** verified
+successes in that skill, provided it has fewer than 3 (ties by score). "Fewest" matters: after 2 bootstrap tasks the
+team itself has fewer than 3, and would otherwise win the slot on score. The others are chosen normally. If that newcomer fails the step (bad work, timeout, crash, stop),
 **failover uses standard discovery**: the highest-scoring eligible agent, so a failed newcomer is always replaced
 by a proven one, never by another newcomer.
 

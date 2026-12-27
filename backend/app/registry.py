@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from . import audit, crypto, db
+from . import audit, crypto, db, trust
+from .config import Params
 
 CAPABILITIES = frozenset({"research", "author", "verify"})
 GRANTABLE_PERMISSIONS = frozenset({"corpus:read", "task:execute", "discovery:request", "review:submit"})
@@ -28,7 +29,8 @@ ACTION_PERMISSIONS: dict[str, str] = {
     "bid": "task:execute",
     "deliver": "task:execute",
     "read_corpus": "corpus:read",
-    # "discover" and "review" are added with their routes in Section 2.
+    "discover": "discovery:request",
+    "review": "review:submit",
 }
 
 CARD_FIELDS = frozenset({"agent_id", "name", "owner_principal", "public_key", "capabilities",
@@ -225,17 +227,22 @@ def authenticate(conn: sqlite3.Connection, envelope: dict[str, Any], allowed_act
     return agent
 
 
-def record_rejection(conn: sqlite3.Connection, rej: Rejected, route: str) -> dict[str, Any]:
-    """Persist a rejection after the failed transaction rolled back: keep a consumed nonce, log the violation."""
+def record_rejection(conn: sqlite3.Connection, rej: Rejected, route: str, params: Params) -> dict[str, Any]:
+    """Persist a rejection after the failed transaction rolled back: keep a consumed nonce, log the violation,
+    and penalise the agent whose own key signed a forgery. The claimed sender is never touched."""
     with db.transaction(conn):
         if rej.keep_nonce:
             conn.execute("INSERT OR IGNORE INTO nonces (sender_id, nonce, expires_at) VALUES (?, ?, ?)",
                          rej.keep_nonce)
-        return audit.append(conn, "SECURITY_VIOLATION",
-                            {"reason": rej.reason, "http_status": rej.status, "route": route,
-                             "claimed_sender": rej.claimed_sender, "action": rej.action,
-                             "attributed_signer": rej.attributed_signer},
-                            actor_id=rej.actor_id)
+        ev = audit.append(conn, "SECURITY_VIOLATION",
+                          {"reason": rej.reason, "http_status": rej.status, "route": route,
+                           "claimed_sender": rej.claimed_sender, "action": rej.action,
+                           "attributed_signer": rej.attributed_signer},
+                          actor_id=rej.actor_id)
+        if rej.attributed_signer:
+            trust.penalise_all_skills(conn, rej.attributed_signer,
+                                      f"forged signature claiming {rej.claimed_sender} (event {ev['seq']})", params)
+        return ev
 
 
 def proven_signer(conn: sqlite3.Connection, envelope: dict[str, Any]) -> str | None:

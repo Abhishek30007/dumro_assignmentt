@@ -42,6 +42,25 @@ def test_impersonation_is_401_and_attributed_to_the_real_signer(ctx):
     assert ev["body"]["attributed_signer"] == ev["actor_id"] == ctx.agent_id("ShadowSpoof")
 
 
+def test_forgery_penalises_the_real_signer_and_not_the_victim(ctx):
+    ctx.register("ShadowSpoof", owner="owner:shadow", capabilities=["research"])
+    atlas_before = ctx.rep("Atlas-Researcher")
+    env = ctx.envelope("ShadowSpoof", BID, sender=ctx.agent_id("Atlas-Researcher"))
+    assert _post(ctx, env).status_code == 401
+    shadow = ctx.rep("ShadowSpoof")["skills"]["research"]
+    assert shadow["penalties"] == 1 and round(shadow["T"], 3) == 0.286
+    assert ctx.rep("Atlas-Researcher") == atlas_before
+    ev = ctx.events("EVIDENCE_ADDED")[-1]
+    assert ev["body"]["agent_id"] == ctx.agent_id("ShadowSpoof") and "forged" in ev["body"]["reason"]
+
+
+def test_plain_tampering_penalises_nobody(ctx):
+    env = ctx.envelope("Atlas-Researcher", BID)
+    env["payload"] = {**BID, "task": "t9"}
+    assert _post(ctx, env).status_code == 401
+    assert ctx.events("EVIDENCE_ADDED") == []
+
+
 def test_stale_and_future_timestamps_are_401(ctx):
     now = crypto.utc_now()
     for delta in (timedelta(seconds=-61), timedelta(seconds=61)):

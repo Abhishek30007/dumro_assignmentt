@@ -59,3 +59,36 @@ Template:
   attribution is recorded in the audit event (`attributed_signer`); the reputation *penalty* for it lands in Section 2.
 - **Evidence:** `cd backend; python -m pytest -q` gives 47 passed. Measured latency of an accepted `POST /messages`
   over 200 requests, two runs: p50 about 11 ms, p95 16.06 ms and 13.24 ms. Commit: pending approval.
+
+## Section 2: Reputation and discovery
+
+- **Used AI for:** `reputation.py` and `discovery.py` (pure), `trust.py`, `reviews.py`, `config.py`, routes
+  `POST /discover`, `POST /reviews`, `GET /reputation`, the operator path of `POST /reputation/adjust`, and 52 new
+  tests (99 total).
+- **Got wrong or assumed wrongly:**
+  - **The handover table was not reproducible from the HLD alone.** It came from a throwaway script that no longer
+    exists, and the HLD did not say how reviews or R were modelled. Before coding I rebuilt the scenario and found the
+    assumptions that give the table exactly: every pair in a verified run reviews each other through receipts;
+    R is the plain success rate (0.5 with no attempts), not a Laplace-smoothed one; S is 0.5. The HLD said "smoothed";
+    it now says what the code does.
+  - **Probation slot went to the wrong agent.** My first rule gave the slot to the highest-scoring agent with fewer
+    than 3 successes. After 2 bootstrap tasks the team itself qualifies, so Quill won the "newcomer" slot and a real
+    newcomer would never have got work. Found by an API test, not by review. Fixed: the slot goes to the
+    least-proven newcomer. HLD updated.
+  - **Anchor chosen by name.** My first draft found the anchor with `WHERE name = 'Vera-Verifier'`. Names are not
+    unique, so anyone registering that name would have become pre-trusted. Fixed before any test ran: the anchor is
+    pinned by `agent_id` in `system_state` at seeding, with a regression test.
+  - **Detector input.** A detector over *all* reviews would flag an honest team running without the anchor (Atlas,
+    Quill, Juno all signed up in the same second). It now reads only review attempts that had no valid receipt.
+  - **Two tests assumed the ring is flagged in one go.** It is flagged once 3 members connect, and the rest are
+    caught in the same step by the shared-owner rule. The code was right and the tests were wrong. Also, Juno is
+    a "newcomer" author too, which broke a probation test until Juno was paused in it.
+  - The HLD's "one honest endorsement raised its leader to 0.08" came from a setup I can't recover. The test setup
+    gives 0.171. The HLD now quotes the tested number.
+- **Deliberately partial:** `issue_receipts` and `record_attempt` have no caller yet besides tests; the Section 3
+  pipeline calls them. Quarantine has no undo route yet (governance, Section 3). The detector cannot see a ring with
+  different claimed owners and spread-out sign-ups (tested as a known gap); receipts and EigenTrust still hold there.
+- **Evidence:** `cd backend; python -m pytest -q` gives 99 passed. `/discover` with 50 agents, n=60: scoring
+  p50 9.1 ms, p95 14.1 ms (target under 50 ms); full HTTP round trip through TestClient p95 46.2 ms. Accepted
+  `POST /messages` p95 was 25 to 29 ms this session, against 13 to 16 ms in Section 1. That route is unchanged,
+  and I have not found the cause. Commit: pending approval.

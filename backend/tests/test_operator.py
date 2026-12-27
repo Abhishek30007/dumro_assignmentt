@@ -38,10 +38,35 @@ def test_missing_or_wrong_token_is_401_and_logged(ctx):
     assert ctx.events("SECURITY_VIOLATION")[-1]["body"]["reason"] == "wrong operator token"
 
 
-def test_operator_passes_the_boundary(ctx):
-    r = ctx.client.post(ROUTE, json=BODY, headers={"X-Operator-Token": ctx.token})
-    assert r.status_code == 501  # boundary is real now; the reputation math lands in Section 2
+def test_operator_adjust_applies_an_audited_penalty(ctx):
+    quill = ctx.agent_id("Quill-Author")
+    r = ctx.client.post(ROUTE, json={"agent_id": quill, "skill": "author", "reason": "adverse finding"},
+                        headers={"X-Operator-Token": ctx.token})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["T_before"] == 0.5 and round(body["T_after"], 3) == 0.286  # beta 2 -> 5
+    assert body["reputation"]["skills"]["author"]["penalties"] == 1
+    ev = ctx.events("EVIDENCE_ADDED")[-1]
+    assert ev["seq"] == body["audit_seq"] and ev["body"]["reason"] == "operator: adverse finding"
     assert ctx.events("SECURITY_VIOLATION") == []
+
+
+def test_operator_adjust_validates_input(ctx):
+    h = {"X-Operator-Token": ctx.token}
+    quill = ctx.agent_id("Quill-Author")
+    assert ctx.client.post(ROUTE, json={"agent_id": quill, "skill": "verify", "reason": "x"}, headers=h).status_code == 422
+    assert ctx.client.post(ROUTE, json={"agent_id": quill, "skill": "author", "reason": "x", "weight": -1},
+                           headers=h).status_code == 422
+    assert ctx.client.post(ROUTE, json={"agent_id": "did:agent:0000000000000000", "skill": "author", "reason": "x"},
+                           headers=h).status_code == 404
+
+
+def test_agent_attempt_on_adjust_changes_nothing(ctx):
+    before = ctx.rep("Atlas-Researcher")
+    env = ctx.envelope("Atlas-Researcher", {"action": "bid", "agent_id": ctx.agent_id("Atlas-Researcher"),
+                                             "skill": "research", "reason": "boost me"})
+    assert ctx.client.post(ROUTE, json=env, headers={"X-Operator-Token": ctx.token}).status_code == 403
+    assert ctx.rep("Atlas-Researcher") == before
 
 
 def test_token_file_matches_and_tamper_shows_in_verify(ctx):

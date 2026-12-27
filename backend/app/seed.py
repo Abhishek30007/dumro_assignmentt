@@ -12,8 +12,9 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from . import crypto, registry
+from . import crypto, db, registry
 
+ANCHOR_NAME = "Vera-Verifier"  # pre-trusted anchor, pinned by agent_id in system_state
 ALL_PERMISSIONS = ["corpus:read", "discovery:request", "review:submit", "task:execute"]
 
 SEED_AGENTS: list[dict[str, Any]] = [
@@ -58,4 +59,7 @@ def seed_agents(conn: sqlite3.Connection, keys_dir: Path) -> dict[str, str]:
             registry.register(conn, build_card(key, spec["name"], spec["owner_principal"], spec["capabilities"],
                                                spec["description"], ALL_PERMISSIONS))
         ids[spec["name"]] = agent_id
+    with db.transaction(conn):
+        conn.execute("INSERT OR IGNORE INTO system_state (key, value) VALUES ('anchor_id', ?)",
+                     (ids[ANCHOR_NAME],))
     return ids
