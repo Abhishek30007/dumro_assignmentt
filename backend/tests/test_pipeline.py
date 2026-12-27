@@ -251,7 +251,7 @@ def test_false_accusation_hurts_the_verifier_not_the_author(ctx):
 # ---------- Probation ----------
 
 def test_batch_of_three_hands_over_to_the_newcomer_with_juno_active(ctx):
-    ctx.op("/demo/bootstrap")
+    ctx.op("/demo/reset")
     ctx.register("Nova-Author", owner="owner:nova")
     nova = ctx.agent_id("Nova-Author")
     assert ctx.discover("Atlas-Researcher", "author").json()["selected"] == ctx.agent_id("Quill-Author")  # loses first
@@ -265,7 +265,7 @@ def test_batch_of_three_hands_over_to_the_newcomer_with_juno_active(ctx):
 
 
 def test_failed_newcomer_is_replaced_by_the_proven_agent(ctx):
-    ctx.op("/demo/bootstrap")
+    ctx.op("/demo/reset")
     ctx.register("Nova-Author", owner="owner:nova")
     behave(ctx, "Nova-Author", "sloppy")
     run = ctx.run(stakes="probation")

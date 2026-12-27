@@ -1,10 +1,11 @@
-"""FastAPI app: identity, signed messages, discovery, reviews, reputation, runs, governance, audit.
+"""FastAPI app: identity, signed messages, discovery, reviews, reputation, runs, governance, attacks, replay, audit.
 
 Start (PowerShell, from backend\\):  python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -12,21 +13,25 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import attacks, audit, control, crypto, db, llm, matchmaker, pipeline, registry, reviews, seed, trust
+from . import (attacks, audit, control, crypto, db, demo, llm, matchmaker, metrics, pipeline, registry, replay, reviews,
+               seed, trust)
 from .config import Params, load_params
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "runtime"
 MAX_PAYLOAD_BYTES = 8192
 # Local names only. Stops a web page from reaching the API through DNS rebinding.
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "testserver"]
+WS_BATCH, WS_POLL_S = 200, 0.2
 MESSAGE_ACTIONS = frozenset({"bid", "deliver", "read_corpus"})
 
 Handler = Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]]
@@ -64,6 +69,28 @@ class RunRequest(BaseModel):
     probation_skill: str = Field(default="author", pattern="^(research|author|verify)$")
 
 
+class NewAgent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    capabilities: list[str] = Field(default=["author"], min_length=1, max_length=3)
+
+
+class SimulateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    threshold: float = Field(ge=0, le=1)
+    anchor: float = Field(ge=0.01, le=1)
+    penalty: float = Field(ge=0, le=20)
+    run_id: str | None = None
+
+
+def _parse(model: type[BaseModel], body: Any) -> Any:
+    """Validate an operator body. Done by hand because the access check must come first."""
+    try:
+        return model.model_validate(body)
+    except ValidationError as err:
+        raise HTTPException(422, err.errors(include_url=False, include_context=False)) from None
+
+
 def _spawn(fn: Callable[..., Any], *args: Any) -> threading.Thread:
     t = threading.Thread(target=fn, args=args, daemon=True)
     t.start()
@@ -71,7 +98,7 @@ def _spawn(fn: Callable[..., Any], *args: Any) -> threading.Thread:
 
 
 def create_app(data_dir: Path | None = None, params: Params | None = None, auto_resume: bool = True) -> FastAPI:
-    """`auto_resume` restarts unfinished runs in the background, picking up from their last accepted step."""
+    """`auto_resume` finishes interrupted runs in the background, and gives a brand-new network its bootstrap runs."""
     data_dir = Path(data_dir or os.environ.get("AGENTMESH_DATA_DIR") or DEFAULT_DATA_DIR)
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "agentmesh.db"
@@ -92,7 +119,7 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
 
     app = FastAPI(title="AgentMesh", version="0.3.0")
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
-    attack_lock = threading.Lock()
+    demo_lock = threading.Lock()   # bootstrap, attacks and reset run one at a time
     app.state.db_path = db_path
     app.state.data_dir = data_dir
     app.state.operator_token = operator_token
@@ -102,8 +129,14 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
     # Held open for the app's lifetime. Otherwise each request closes the last connection, and SQLite then
     # checkpoints and deletes the WAL file every time.
     app.state.keepalive = db.connect(db_path)
+
+    def start_up() -> None:
+        with demo_lock:
+            pipeline.resume_unfinished(env)
+            demo.bootstrap_if_empty(env)
+
     if auto_resume:
-        _spawn(pipeline.resume_unfinished, env)
+        _spawn(start_up)
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         c = db.connect(db_path)
@@ -159,10 +192,10 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
     @app.get("/health")
     def health(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
         count = conn.execute("SELECT COUNT(*) AS n FROM agents").fetchone()["n"]
-        head = conn.execute("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
-        return {"status": "ok", "llm_mode": os.environ.get("LLM_MODE", "local"), "agents": count,
-                "audit_head": head["event_hash"] if head else audit.GENESIS_HASH, "server_public_key": server_pub,
-                "llm_enabled": env.llm_cfg.enabled, "kill_switch": "on" if control.kill_switch_on(conn) else "off"}
+        head = conn.execute("SELECT seq, event_hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
+        return {"status": "ok", "agents": count, "audit_seq": head["seq"], "audit_head": head["event_hash"],
+                "server_public_key": server_pub, "llm_mode": env.llm_cfg.mode, "llm_enabled": env.llm_cfg.enabled,
+                "params": asdict(params), "kill_switch": "on" if control.kill_switch_on(conn) else "off"}
 
     @app.get("/operator/session")
     def operator_session(request: Request, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, str]:
@@ -228,10 +261,7 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
     def reputation_adjust(request: Request, body: Any = Body(None),
                           conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
         require_operator(conn, request, body, "POST /reputation/adjust")
-        try:
-            adj = Adjustment.model_validate(body)
-        except ValidationError as err:
-            raise HTTPException(422, err.errors(include_url=False, include_context=False)) from None
+        adj = _parse(Adjustment, body)
         if registry.get_agent(conn, adj.agent_id) is None:
             raise HTTPException(404, "unknown agent")
         try:
@@ -259,10 +289,7 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
         """Operator. Probation runs may be batched (1-3) so a judge can watch the handover in one click.
         `wait=true` runs them before answering (tests and scripts); otherwise they run in the background."""
         require_operator(conn, request, body, "POST /runs")
-        try:
-            req = RunRequest.model_validate(body)
-        except ValidationError as err:
-            raise HTTPException(422, err.errors(include_url=False, include_context=False)) from None
+        req = _parse(RunRequest, body)
         if req.batch_count > 1 and req.stakes != "probation":
             raise HTTPException(422, "batch_count above 1 is only for probation runs")
         batch_id = uuid.uuid4().hex if req.batch_count > 1 else None
@@ -277,6 +304,12 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
             _spawn(_execute_batch, run_ids)
         statuses = {r: conn.execute("SELECT status FROM runs WHERE run_id = ?", (r,)).fetchone()[0] for r in run_ids}
         return {"run_ids": run_ids, "statuses": statuses}
+
+    @app.get("/runs")
+    def list_runs(limit: int = Query(20, ge=1, le=100),
+                  conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+        return [dict(r) for r in conn.execute("SELECT run_id, topic, stakes, status, error, reworks, created_at FROM runs "
+                                              "ORDER BY created_at DESC LIMIT ?", (limit,))]
 
     @app.get("/runs/{run_id}")
     def get_run(run_id: str, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
@@ -302,15 +335,84 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
             raise HTTPException(404, "unknown run")
         return {"run_id": run_id, "status": pipeline.execute(env, run_id)}
 
-    @app.post("/demo/bootstrap")
-    def demo_bootstrap(request: Request, body: Any = Body(None),
-                       conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
-        """Operator. Two real standard runs, so starting reputation is earned, not typed in."""
-        require_operator(conn, request, body, "POST /demo/bootstrap")
-        run_ids = pipeline.bootstrap(env, 2)
-        return {"run_ids": run_ids,
-                "statuses": {r: conn.execute("SELECT status FROM runs WHERE run_id = ?", (r,)).fetchone()[0]
-                             for r in run_ids}}
+    @app.post("/demo/reset")
+    def demo_reset(request: Request, body: Any = Body(None),
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. Back to four agents with two real runs behind them. The audit log is kept."""
+        require_operator(conn, request, body, "POST /demo/reset")
+        with demo_lock:
+            return demo.reset(env)
+
+    @app.post("/demo/agents", status_code=201)
+    def demo_register(request: Request, body: Any = Body(None),
+                      conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. Adds a new honest agent to the running network, with no restart and no head start."""
+        require_operator(conn, request, body, "POST /demo/agents")
+        req = _parse(NewAgent, body)
+        try:
+            return demo.register_agent(env, req.name, req.capabilities)
+        except registry.RegistrationError as err:
+            raise HTTPException(err.status, err.reason) from None
+
+    # ---------- Trust Replay and metrics ----------
+
+    def load_history(conn: sqlite3.Connection, run_id: str | None = None) -> replay.History:
+        """Read-only. The newest 200 choices, or one run's."""
+        rows = conn.execute("SELECT id, run_id, step_index, capability, selected_id, inputs_json FROM discoveries "
+                            "WHERE ? IS NULL OR run_id = ? ORDER BY id DESC LIMIT 200", (run_id, run_id)).fetchall()
+        return replay.History(
+            decisions=[{**dict(r), "inputs": json.loads(r["inputs_json"])} for r in reversed(rows)],
+            evidence=[dict(r) for r in conn.execute("SELECT id, agent_id, skill, kind, weight, created_ts "
+                                                    "FROM skill_evidence ORDER BY id")],
+            reviews=[dict(r) for r in conn.execute("SELECT id, reviewer_id, subject_id FROM reviews WHERE status = "
+                                                   "'accepted' AND rating >= ? ORDER BY id", (trust.POSITIVE_RATING,))],
+            anchors=frozenset(trust.anchors(conn)))
+
+    @app.get("/replay/runs/{run_id}")
+    def replay_run(run_id: str, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """One run's audit events in order, for scrubbing through it."""
+        if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+            raise HTTPException(404, "unknown run")
+        rows = conn.execute("SELECT * FROM audit_events WHERE run_id = ? ORDER BY seq", (run_id,))
+        return {"run_id": run_id, "events": [audit.row_to_event(r) for r in rows]}
+
+    @app.post("/replay/simulate")
+    def replay_simulate(request: Request, body: Any = Body(None),
+                        conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. What would other trust settings have chosen? Changes nothing."""
+        require_operator(conn, request, body, "POST /replay/simulate")
+        req = _parse(SimulateRequest, body)
+        conn.execute("PRAGMA query_only=ON")   # SQLite itself now refuses writes on this connection
+        return replay.simulate(load_history(conn, req.run_id), replay.Settings(req.threshold, req.anchor, req.penalty))
+
+    @app.get("/metrics/summary")
+    def metrics_summary(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        return metrics.summary(conn, env.llm_cfg.enabled)
+
+    @app.websocket("/ws/events")
+    async def ws_events(ws: WebSocket, after_seq: int = 0) -> None:
+        """Replays every event after `after_seq`, then streams new ones. Reading committed rows by sequence number means
+        a client can neither miss an event nor see one that was rolled back."""
+        origin = ws.headers.get("origin")
+        if origin and urlsplit(origin).hostname not in ALLOWED_HOSTS:
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        gone = asyncio.create_task(ws.receive())   # clients never send, so this ends only when they leave
+        c = db.connect(db_path)
+        try:
+            while not gone.done():
+                events = await asyncio.to_thread(audit.list_events, c, after_seq, WS_BATCH)
+                for ev in events:
+                    await ws.send_json({k: v for k, v in ev.items() if k != "prev_hash"})
+                    after_seq = ev["seq"]
+                if len(events) < WS_BATCH:
+                    await asyncio.wait({gone}, timeout=WS_POLL_S)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            gone.cancel()
+            c.close()
 
     # ---------- Attack arena ----------
 
@@ -320,7 +422,7 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
         """Operator. One attack at a time; the attackers themselves get no privileges."""
         require_operator(conn, request, body, f"POST /attacks/{kind}")
-        with attack_lock:
+        with demo_lock:
             try:
                 return attacks.run_attack(app, env, kind)
             except attacks.AttackNotPossible as err:

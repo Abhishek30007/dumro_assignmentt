@@ -13,7 +13,7 @@ REPORT_FIELDS = {"attack_type", "attempted_action", "steps", "network_defense_tr
 
 @pytest.fixture
 def arena(ctx):
-    ctx.op("/demo/bootstrap")
+    ctx.op("/demo/reset")
     return ctx
 
 

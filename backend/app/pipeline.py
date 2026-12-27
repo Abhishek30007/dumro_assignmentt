@@ -156,7 +156,7 @@ def resume_unfinished(env: Env) -> list[str]:
     return ids
 
 
-def bootstrap(env: Env, count: int = 2) -> list[str]:
+def bootstrap(env: Env, count: int) -> list[str]:
     """Earn starting reputation with real standard runs, one per topic in sorted order."""
     ids = []
     for topic in sorted(env.corpus)[:count]:

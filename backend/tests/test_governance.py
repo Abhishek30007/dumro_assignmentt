@@ -25,7 +25,7 @@ def test_may_work():
         assert not governance.may_work(s, False)[0]
 
 
-OPERATOR_ROUTES = ["/runs", "/runs/x/resume", "/demo/bootstrap", "/governance/kill-switch",
+OPERATOR_ROUTES = ["/runs", "/runs/x/resume", "/demo/reset", "/governance/kill-switch",
                    "/governance/reset-kill-switch", *(f"/agents/x/{a}" for a in governance.TRANSITIONS)]
 
 

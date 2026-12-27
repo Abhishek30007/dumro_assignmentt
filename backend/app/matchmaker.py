@@ -63,13 +63,17 @@ def discover(conn: sqlite3.Connection, requester: str, payload: dict[str, Any], 
         f"SELECT owner_principal FROM agents WHERE agent_id IN ({','.join('?' * len(participants))})",
         sorted(participants))})) if participants else ()
     t0 = time.perf_counter()
-    cands = trust.candidates(conn, capability, params, time.time())
+    now_s = time.time()
+    cands = trust.candidates(conn, capability, params, now_s)
     req = discovery.Request(capability, requester, run_participants=tuple(sorted(participants)),
                             participant_owners=owners, failed_this_step=tuple(sorted(failed)),
                             probation_slot_open=slot_open, probation_incumbent=incumbent)
     rationale = discovery.rank(cands, req, params.trust_threshold, params.probation_max_successes)
     latency_ms = (time.perf_counter() - t0) * 1000
-    inputs = {"request": asdict(req), "candidates": [asdict(c) for c in cands], "params": asdict(params)}
+    inputs = {"request": asdict(req), "candidates": [asdict(c) for c in cands], "params": asdict(params),
+              "as_of": {"now_s": now_s, **{f"{name}_id": conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}")
+                                           .fetchone()[0]
+                                           for name, table in (("evidence", "skill_evidence"), ("review", "reviews"))}}}
     cur = conn.execute(
         "INSERT INTO discoveries (run_id, step_index, requester_id, capability, mode, selected_id, inputs_json, "
         "rationale_json, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

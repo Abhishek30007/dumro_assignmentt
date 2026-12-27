@@ -156,7 +156,7 @@ def test_outsider_who_signed_into_the_ring_or_shares_its_owner_is_penalised():
 
 # ---------- Purity (C1) ----------
 
-@pytest.mark.parametrize("module", ["crypto.py", "reputation.py", "discovery.py", "verifier.py", "governance.py"])
+@pytest.mark.parametrize("module", ["crypto.py", "reputation.py", "discovery.py", "verifier.py", "governance.py", "replay.py"])
 def test_math_modules_are_pure(module):
     tree = ast.parse((pathlib.Path(__file__).parent.parent / "app" / module).read_text(encoding="utf-8"))
     imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}

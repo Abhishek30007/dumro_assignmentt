@@ -243,7 +243,7 @@ judge can note down earlier.
 
 | Route | Access |
 |---|---|
-| `GET /health`, `/agents`, `/runs/{id}`, `/audit`, `/audit/verify`, `/metrics/summary`, `/replay/runs/{id}` | open, read-only |
+| `GET /health`, `/agents`, `/reputation`, `/topics`, `/runs`, `/runs/{id}`, `/audit`, `/audit/verify`, `/metrics/summary`, `/replay/runs/{id}` | open, read-only |
 | `GET /agents/{id}/.well-known/agent-card.json` | open |
 | `GET /operator/session` | local UI and scripts only (see section 4) |
 | `POST /agents` | self-signed card |
@@ -254,13 +254,17 @@ judge can note down earlier.
 | `POST /runs/{id}/resume` | operator |
 | `POST /governance/kill-switch`, `/governance/reset-kill-switch` | operator |
 | `POST /attacks/impersonation`, `/fake-reviews`, `/bad-work`, `/sleeper-edge`, `/rbac-probe` | operator |
-| `POST /replay/simulate`, `/demo/reset` | operator |
+| `POST /replay/simulate`, `/demo/reset`, `/demo/agents` | operator |
 | `WS /ws/events?after_seq=N` | open; replays missed events, then streams |
 
 WebSocket message: `{seq, ts, type, actor_id, run_id, body, event_hash}`. It is sent after commit, so the UI never
 shows something that was rolled back.
 
-**Simulator limits.** It recomputes selection and exclusion from recorded inputs. If another agent would have been
+**Demo reset** stops all work, wipes everything except the audit log and used nonces, re-seeds the four agents and runs
+2 bootstrap tasks. Metrics count from the last reset.
+
+**Simulator limits.** Each choice stores its inputs and the last evidence and review it could see, so unchanged settings
+must reproduce every recorded choice; the output says how many did. It recomputes selection and exclusion from recorded inputs. If another agent would have been
 picked, its work never happened, so the output says "outcome unknown".
 
 **Metrics.** All come from SQL over real rows. Local mode shows token cost as "none", not an estimate.

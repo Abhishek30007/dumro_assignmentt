@@ -144,3 +144,19 @@ Template:
 - **Results:** impersonation, fake reviews and bad work blocked (attacker trust 0.500 to 0.286 each; the review ring
   quarantined). **The sleeper got through**: its biased notes were accepted, and one strike left it at 0.500.
 - **Evidence:** 184 passed, 0 failed, plus a live CLI run of all five.
+
+## Section 5: Replay, metrics, event stream, reset
+
+- **Used AI for:** `replay.py` (pure), `metrics.py`, `demo.py`, `WS /ws/events`, the reset, registration, simulator and
+  metrics routes, and 21 tests.
+- **Got wrong or assumed wrongly:**
+  - **Section 2 did not record enough to replay penalties.** It stored each candidate's finished T and E, so a different
+    penalty or anchor weight could not be recomputed. Each choice now also stores the last evidence and review it could
+    see. With unchanged settings the replay must reproduce every recorded choice, and the API reports how many did.
+  - My first percentile code was a one-line trick nobody could explain in a live call. Rewritten as plain nearest-rank.
+  - `uvicorn` alone cannot serve WebSockets. The `websockets` package happened to be installed here, so a fresh clone
+    would have failed. Added to `requirements.txt`.
+  - The event stream first looked like it needed a broadcast queue. Rejected: reading committed rows by sequence number
+    is simpler and cannot miss an event or show one that was rolled back. The cost is up to 0.2 s of delay.
+- **Choices:** the demo reset never erases the audit log. Metrics with no data show nothing rather than a placeholder.
+- **Evidence:** 205 passed, 0 failed. `/discover` with 50 agents, n=60: scoring p95 14.3 ms.
