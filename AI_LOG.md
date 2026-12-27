@@ -177,3 +177,28 @@ Template:
   - "The log was changed" was shown for a mistyped hash, which claims too much. It now says the check failed and why.
 - **Evidence:** 207 passed, 0 failed; `npm run build` passes. `/discover` with 50 agents, n=60: scoring p95 13.0 ms,
   full request p95 49.4 ms, which is close to the 50 ms goal on this PC.
+
+## Section 7: Docker and submission pack
+
+- **Used AI for:** both Dockerfiles, `docker-compose.yml`, the nginx proxy, `scripts/verify_e2e.py`, `README.md`, the
+  one-pager, the demo script and the live call map.
+- **Got wrong or assumed wrongly:**
+  - The proxy was first planned to send a fixed `localhost` host name to the backend. That would have switched off the
+    host allow-list from Section 4, so it passes the browser's own host name instead.
+  - **Two of the planned live-call edits did not work when tried on a scratch copy.** One used a field that does not
+    exist. The other added a topic with 2 snippets when the verifier needs 3. The map now lists tried edits.
+  - The planned "raise the threshold to 0.60" example would have locked out every new agent, since they start at 0.50.
+  - **The first end-to-end script and demo script were a coin flip.** Both ran a normal task before the three probation
+    tasks. That leaves the two authors with equal records, so tiny timing differences pick the winner. It passed once and
+    failed on the next run. We had met this same tie in Section 3 and forgot it. Both now skip that task, and the script
+    compares the recorded scores instead.
+  - During a batch the UI showed the last task, empty, instead of the one being worked on. Fixed.
+  - A browser leaving in the middle of an event printed an error trace in the backend log. Harmless, now handled.
+  - One end-to-end run timed out with a task stuck for 17 minutes. It looked like a deadlock. The Windows power log showed
+    the PC had gone to sleep at those exact seconds, and the task finished correctly after waking. No code was changed.
+- **Not checked:** Docker Desktop was not running on this PC, so the images were never built or started here. Only
+  `docker compose config` was checked. The end-to-end script ran against the same production UI build and backend
+  without Docker. The live AI model path has never been called with a real key.
+- **Evidence:** 207 passed, 0 failed. `verify_e2e.py`: 25 of 25 checks passed twice in a row, from a clean copy with a
+  new Python environment and `npm ci`. `/discover` with 50 agents: scoring p95 13 to 17 ms, but the full request p95 was
+  44 to 61 ms across runs, so the 50 ms goal is not always met end to end. The one-pager prints on one A4 page. Secret scan of all tracked files and history: clean.

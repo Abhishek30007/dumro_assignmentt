@@ -408,7 +408,7 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
                     after_seq = ev["seq"]
                 if len(events) < WS_BATCH:
                     await asyncio.wait({gone}, timeout=WS_POLL_S)
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError):   # uvicorn raises RuntimeError if the client leaves mid-send
             pass
         finally:
             gone.cancel()

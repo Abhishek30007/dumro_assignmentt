@@ -42,7 +42,7 @@ class Request:
     requester_id: str
     run_participants: tuple[str, ...] = ()        # agents already working in this run (requester included)
     participant_owners: tuple[str, ...] = ()      # their owners, for verifier independence
-    failed_this_step: tuple[str, ...] = ()        # rejected, crashed, timed out or discarded on this very step
+    failed_this_step: tuple[str, ...] = ()        # rejected, crashed, timed out or stopped on this very step
     probation_slot_open: bool = False             # probation run whose single newcomer step is not used yet
     probation_incumbent: str | None = None        # newcomer that passed the previous run of the same batch
 

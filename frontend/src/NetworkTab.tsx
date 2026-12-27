@@ -17,7 +17,10 @@ export function NetworkTab({ network, events, name, refresh }: {
   const [runId, setRunId] = useState<string | null>(null);
   const [run, setRun] = useState<Run | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
-  const shownId = runId && network.runs.some((r) => r.run_id === runId) ? runId : network.runs[0]?.run_id ?? null;
+  const known = (id: string | null) => network.runs.some((r) => r.run_id === id);
+  // Unless a task was picked, follow the one that is working now. In a batch that is not the newest one.
+  const active = events.findLast((e) => e.run_id && known(e.run_id))?.run_id;
+  const shownId = (known(runId) ? runId : active ?? network.runs[0]?.run_id) ?? null;
   const progress = events.findLast((e) => e.run_id === shownId)?.seq;
 
   useEffect(() => {

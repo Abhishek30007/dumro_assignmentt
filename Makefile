@@ -1,5 +1,4 @@
 # Optional shortcuts. The README gives the same commands for PowerShell.
-# Targets start working as their sections land (see docs/ACTION_PLAN.md).
 .PHONY: up down test e2e
 
 # PowerShell: docker compose up --build

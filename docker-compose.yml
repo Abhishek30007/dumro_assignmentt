@@ -1,0 +1,27 @@
+# Start: docker compose up --build      UI: http://127.0.0.1:5173
+# Both ports are bound to 127.0.0.1 on purpose: the operator token is handed to any local caller.
+name: agentmesh
+
+services:
+  backend:
+    build: ./backend
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      LLM_MODE: ${LLM_MODE:-local}
+      LLM_MODEL: ${LLM_MODEL:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      TRUST_THRESHOLD: ${TRUST_THRESHOLD:-0.45}
+      EIGENTRUST_ANCHOR: ${EIGENTRUST_ANCHOR:-0.20}
+      BAD_WORK_PENALTY: ${BAD_WORK_PENALTY:-3.0}
+      STEP_DELAY_MS: ${STEP_DELAY_MS:-900}
+    volumes: ["agentmesh-data:/data"]
+
+  frontend:
+    build: ./frontend
+    ports: ["127.0.0.1:5173:8080"]
+    depends_on:
+      backend: { condition: service_healthy }
+
+volumes:
+  agentmesh-data:
