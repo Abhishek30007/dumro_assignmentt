@@ -2,7 +2,7 @@
 
 WAL mode lets readers run while one writer commits. Every write goes through `transaction()`, which takes the
 write lock up front (BEGIN IMMEDIATE) so the audit hash chain can never fork under concurrent requests.
-Tables for later sections (steps, ...) are added by those sections.
+`init_schema()` also adds columns that later sections need to databases created by earlier ones.
 """
 
 from __future__ import annotations
@@ -115,6 +115,19 @@ CREATE TABLE IF NOT EXISTS discoveries (
     created_at     TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS steps (
+    idempotency_key     TEXT PRIMARY KEY,  -- run_id:step_index
+    run_id              TEXT NOT NULL REFERENCES runs(run_id),
+    step_index          INTEGER NOT NULL,
+    capability          TEXT NOT NULL,
+    accepted_attempt_id TEXT,              -- the one accepted result; NULL until then
+    UNIQUE (run_id, step_index)
+);
+
+-- At most one accepted attempt per step, enforced by SQLite itself.
+CREATE UNIQUE INDEX IF NOT EXISTS one_accepted_attempt_per_step
+    ON attempts (idempotency_key) WHERE status = 'accepted';
+
 CREATE TABLE IF NOT EXISTS audit_events (
     seq        INTEGER PRIMARY KEY,
     ts         TEXT NOT NULL,
@@ -132,14 +145,29 @@ def connect(db_path: Path) -> sqlite3.Connection:
     """Autocommit connection (isolation_level=None) so `transaction()` controls BEGIN/COMMIT explicitly."""
     conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")  # safe with WAL if the app crashes; a power cut may lose the last commits
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
     return conn
 
 
+# Columns added after a table first shipped: (table, column, declaration).
+MIGRATIONS = [
+    ("runs", "probation_skill", "TEXT"),
+    ("runs", "reworks", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "result_json", "TEXT"),
+    ("runs", "error", "TEXT"),
+    ("runs", "batch_id", "TEXT"),
+]
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")   # stored in the file, so once is enough
     conn.executescript(SCHEMA)
+    for table, column, decl in MIGRATIONS:
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 @contextmanager

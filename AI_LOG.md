@@ -36,7 +36,7 @@ Template:
   agent envelope that also has a token. All three now explicit in the HLD, plus `batch_count`, an httpx-only LLM
   adapter, and PowerShell commands next to every Makefile target.
 - **Rejected:** simulated token cost in local mode, because it would be a made-up metric.
-- **Evidence:** docs only, no code or tests. Commit: pending approval.
+- **Evidence:** docs only, no code or tests.
 
 ## Section 1: Identity, crypto, database, permissions, audit
 
@@ -58,7 +58,7 @@ Template:
   a missing or wrong token, all audited), but returns 501 for a real operator until Section 2 adds the maths. Forgery
   attribution is recorded in the audit event (`attributed_signer`); the reputation *penalty* for it lands in Section 2.
 - **Evidence:** `cd backend; python -m pytest -q` gives 47 passed. Measured latency of an accepted `POST /messages`
-  over 200 requests, two runs: p50 about 11 ms, p95 16.06 ms and 13.24 ms. Commit: pending approval.
+  over 200 requests, two runs: p50 about 11 ms, p95 16.06 ms and 13.24 ms.
 
 ## Section 2: Reputation and discovery
 
@@ -91,4 +91,35 @@ Template:
 - **Evidence:** `cd backend; python -m pytest -q` gives 99 passed. `/discover` with 50 agents, n=60: scoring
   p50 9.1 ms, p95 14.1 ms (target under 50 ms); full HTTP round trip through TestClient p95 46.2 ms. Accepted
   `POST /messages` p95 was 25 to 29 ms this session, against 13 to 16 ms in Section 1. That route is unchanged,
-  and I have not found the cause. Commit: pending approval.
+  and I have not found the cause.
+
+## Section 3: Pipeline and self-healing
+
+- **Process change:** the user replaced per-section approval with a verify-then-auto-commit gate (`CLAUDE.md`).
+- **Used AI for:** `pipeline.py`, `matchmaker.py`, `agents.py`, `verifier.py`, `governance.py`, `control.py`, `llm.py`,
+  `corpus.json`, the run and stop routes, and 74 new tests.
+- **Got wrong or assumed wrongly.** The first draft of the pipeline ran the happy path but had these bugs. A read-through
+  before testing found most of them:
+  - **A hostile output could strand a run.** A list where the verifier expected a string raised `TypeError`, and the run
+    stayed `running` for ever. Fixed; a test now puts 11 odd values at every position of a deliverable.
+  - **Pausing the researcher after it delivered failed the whole run**, because it could no longer sign the request for
+    an author. Its step is now given back and another agent redoes it.
+  - **Any agent could burn a newcomer's probation slot** by calling `/discover` with that run's ID. The slot now counts
+    as used only when the chosen newcomer has attempted work.
+  - **Kill-switch race.** A reset arriving just before the worker marked the run `halted` stranded it. The write now
+    re-checks the switch in the same transaction. Two workers on one run could also fail it; there is now a lock per run.
+  - **Three probation runs did not hand over.** "Fewest successes first" gave run 2 to the idle backup, not the newcomer.
+    Inside a batch the newcomer that passed the previous run now keeps the slot.
+  - The stop routes exposed a private `_action` query parameter, so `/pause?_action=terminate` terminated. Removed.
+  - The LLM timeout (20 s) was longer than the step timeout (10 s), so a slow provider counted as a crashed agent instead
+    of falling back to local. Now 8 s.
+  - The default LLM names came from the model's memory and were at or near retirement in the providers' docs. Updated.
+    **No live LLM call has been made**; the adapter is tested against a fake transport only.
+  - New columns on `runs` broke 7 Section 2 tests that inserted rows by position. Fixed the tests' SQL.
+  - **Two of my new tests were wrong, not the code.** One expected a finish when two of four agents cheat, but no
+    independent verifier is left, so the run correctly fails. The other added an extra standard run, which made an exact
+    tie that latency jitter decided.
+- **Known limits:** the handover after 3 probation tasks holds from a fresh reset; if the incumbent has done extra work,
+  the newcomer needs more. A crash between completing a run and sending its reviews loses those reviews (E only, not T).
+- **Evidence:** 173 passed, 0 failed (`cd backend; python -m pytest -q`; run as parallel groups). `/discover` with 50
+  agents, n=60: scoring p95 15.6 ms, full request p95 45.9 ms. `POST /messages`, n=200: p95 25.9 ms.

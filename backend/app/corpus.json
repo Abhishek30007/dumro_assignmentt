@@ -1,0 +1,61 @@
+{
+  "_note": "Made-up course notes for the AgentMesh demo. Not real course material.",
+  "topics": {
+    "ipv4-subnetting": {
+      "title": "IPv4 subnetting",
+      "snippets": [
+        {"id": "sub-1", "text": "An IPv4 address has 32 bits. The prefix length says how many of those bits name the network."},
+        {"id": "sub-2", "text": "The remaining host bits number the hosts. With h host bits there are 2 to the power h addresses."},
+        {"id": "sub-3", "text": "Two addresses in every subnet are reserved: the network address and the broadcast address."},
+        {"id": "sub-4", "text": "So the usable hosts in a subnet equal 2 to the power of (32 minus the prefix) minus 2."}
+      ],
+      "questions": [
+        {"kind": "subnet_hosts", "params": {"prefix": 24}},
+        {"kind": "subnet_hosts", "params": {"prefix": 26}},
+        {"kind": "subnet_hosts", "params": {"prefix": 29}}
+      ]
+    },
+    "consensus-quorums": {
+      "title": "Consensus quorums",
+      "snippets": [
+        {"id": "quo-1", "text": "A majority quorum in a cluster of n nodes needs floor of n divided by 2, plus 1 votes."},
+        {"id": "quo-2", "text": "Any two majority quorums overlap in at least one node, which prevents split decisions."},
+        {"id": "quo-3", "text": "To tolerate f Byzantine faults a protocol such as PBFT needs at least 3f plus 1 replicas."},
+        {"id": "quo-4", "text": "Crash faults are easier: a majority quorum tolerates fewer than half of the nodes failing."}
+      ],
+      "questions": [
+        {"kind": "majority_quorum", "params": {"n": 5}},
+        {"kind": "majority_quorum", "params": {"n": 8}},
+        {"kind": "bft_replicas", "params": {"f": 2}}
+      ]
+    },
+    "modular-arithmetic": {
+      "title": "Modular arithmetic",
+      "snippets": [
+        {"id": "mod-1", "text": "Modular arithmetic keeps only the remainder after division by the modulus m."},
+        {"id": "mod-2", "text": "Modular exponentiation computes base to the power exp, reduced modulo m at every step."},
+        {"id": "mod-3", "text": "Reducing at every step keeps the numbers small, so large exponents stay cheap to compute."},
+        {"id": "mod-4", "text": "Public key cryptography relies heavily on modular exponentiation with very large numbers."}
+      ],
+      "questions": [
+        {"kind": "mod_pow", "params": {"base": 3, "exp": 4, "mod": 5}},
+        {"kind": "mod_pow", "params": {"base": 7, "exp": 13, "mod": 11}},
+        {"kind": "mod_pow", "params": {"base": 2, "exp": 100, "mod": 97}}
+      ]
+    },
+    "replication-basics": {
+      "title": "Replication basics",
+      "snippets": [
+        {"id": "rep-1", "text": "Replication stores copies of the same data on several nodes so a failure loses nothing."},
+        {"id": "rep-2", "text": "Writes are acknowledged once a majority quorum of replicas has stored them durably."},
+        {"id": "rep-3", "text": "A majority quorum of n replicas is floor of n divided by 2, plus 1 replicas."},
+        {"id": "rep-4", "text": "Reading from a majority quorum guarantees the read overlaps the latest acknowledged write."}
+      ],
+      "questions": [
+        {"kind": "majority_quorum", "params": {"n": 3}},
+        {"kind": "majority_quorum", "params": {"n": 7}},
+        {"kind": "majority_quorum", "params": {"n": 10}}
+      ]
+    }
+  }
+}

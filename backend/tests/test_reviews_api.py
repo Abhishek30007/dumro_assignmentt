@@ -51,7 +51,8 @@ def test_forged_or_altered_receipts_are_rejected(ctx):
 def test_receipts_need_a_completed_run(ctx):
     c = ctx.conn()
     with db.transaction(c):
-        c.execute("INSERT INTO runs VALUES ('r1', 't', 'standard', 'running', 'now')")
+        c.execute("INSERT INTO runs (run_id, topic, stakes, status, created_at) "
+                  "VALUES ('r1', 't', 'standard', 'running', 'now')")
     try:
         with db.transaction(c):
             reviews.issue_receipts(c, ctx.app.state.server_key, "r1", [ctx.agent_id("Atlas-Researcher"),

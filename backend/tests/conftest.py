@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import crypto, db, reviews, seed, trust
+from app.config import Params
 from app.main import create_app
 
 
@@ -48,13 +50,23 @@ class Ctx:
         assert r.status_code == 201, r.text
         return r.json()
 
+    def op(self, path: str, body: dict[str, Any] | None = None):
+        """POST to an operator route with the operator token."""
+        return self.client.post(path, json=body, headers={"X-Operator-Token": self.token})
+
+    def run(self, topic: str = "ipv4-subnetting", **body: Any) -> dict[str, Any]:
+        """Run the real pipeline to the end through the API and return the (last) run."""
+        r = self.op("/runs?wait=true", {"topic": topic, **body})
+        assert r.status_code == 202, r.text
+        return self.client.get(f"/runs/{r.json()['run_ids'][-1]}").json()
+
     def set_status(self, name: str, status: str) -> None:
         c = self.conn()
         c.execute("UPDATE agents SET status = ? WHERE agent_id = ?", (status, self.agent_id(name)))
         c.close()
 
     def complete_run(self, roles: dict[str, str], stakes: str = "standard", review: bool = True) -> str:
-        """Stand-in for the Section 3 pipeline: a completed, verified run. Each agent (name -> skill) gets an
+        """Builds a completed, verified run directly, for reputation tests that do not need the pipeline. Each agent (name -> skill) gets an
         accepted attempt and one success; receipts are issued; every participant reviews every other through the
         real POST /reviews route."""
         run_id = secrets.token_hex(8)
@@ -92,6 +104,7 @@ class Ctx:
 
 
 @pytest.fixture
-def ctx(tmp_path: Path) -> Ctx:
-    app = create_app(tmp_path)
-    return Ctx(app, TestClient(app), tmp_path, app.state.operator_token)
+def ctx(tmp_path: Path) -> Iterator[Ctx]:
+    app = create_app(tmp_path, Params(retry_base_ms=1), auto_resume=False)
+    with TestClient(app) as client:   # one event loop for the whole test, instead of one per request
+        yield Ctx(app, client, tmp_path, app.state.operator_token)

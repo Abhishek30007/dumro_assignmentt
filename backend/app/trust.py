@@ -16,7 +16,10 @@ from typing import Any
 from . import audit, db, discovery, reputation
 from .config import Params
 
-ATTEMPT_STATUSES = frozenset({"accepted", "rejected", "timeout", "crashed"})
+# superseded: redone because an earlier step was rejected (not this agent's fault).
+# discarded: thrown away because a stop arrived mid-step (not this agent's fault). Neither counts towards R.
+ATTEMPT_STATUSES = frozenset({"accepted", "rejected", "timeout", "crashed", "superseded", "discarded"})
+COUNTED_STATUSES = ("accepted", "rejected", "timeout", "crashed")
 BREAKER_FAILURES = frozenset({"timeout", "crashed"})  # bad work is penalised, not retried; it does not trip the breaker
 
 
@@ -113,8 +116,9 @@ def breaker_is_open(conn: sqlite3.Connection, agent_id: str, now_s: float) -> bo
 
 
 def _availability_and_latency(conn: sqlite3.Connection, agent_id: str) -> tuple[float, float]:
-    rows = conn.execute("SELECT status, latency_ms FROM attempts WHERE agent_id = ? ORDER BY created_ts DESC LIMIT ?",
-                        (agent_id, reputation.WINDOW)).fetchall()[::-1]
+    rows = conn.execute("SELECT status, latency_ms FROM attempts WHERE agent_id = ? AND status IN (?, ?, ?, ?) "
+                        "ORDER BY created_ts DESC LIMIT ?", (agent_id, *COUNTED_STATUSES, reputation.WINDOW)).fetchall()
+    rows = rows[::-1]
     outcomes = [r["status"] == "accepted" for r in rows]
     latencies = [r["latency_ms"] for r in rows if r["status"] == "accepted" and r["latency_ms"] is not None]
     return reputation.availability(outcomes), reputation.latency_score(latencies)
@@ -150,7 +154,8 @@ def candidates(conn: sqlite3.Connection, capability: str, params: Params, now_s:
     """Every registered agent as a discovery candidate. Filtering happens in discovery.py so reasons are recorded."""
     E = network_trust(conn, params)
     out = []
-    for row in conn.execute("SELECT agent_id, name, owner_principal, status, card_json FROM agents ORDER BY agent_id"):
+    for row in conn.execute("SELECT agent_id, name, owner_principal, status, card_json, created_at FROM agents "
+                            "ORDER BY agent_id"):
         aid = row["agent_id"]
         perms = tuple(r["permission"] for r in conn.execute(
             "SELECT permission FROM agent_permissions WHERE agent_id = ? ORDER BY permission", (aid,)))
@@ -160,7 +165,8 @@ def candidates(conn: sqlite3.Connection, capability: str, params: Params, now_s:
             capabilities=tuple(json.loads(row["card_json"])["capabilities"]), permissions=perms,
             status=row["status"], breaker_open=breaker_is_open(conn, aid, now_s),
             T=round(skill_trust(conn, aid, capability, params, now_s), 6), E=round(E.get(aid, 0.0), 6),
-            R=round(R, 6), S=round(S, 6), verified_successes=verified_successes(conn, aid, capability)))
+            R=round(R, 6), S=round(S, 6), verified_successes=verified_successes(conn, aid, capability),
+            created_ts=created_ts(row["created_at"])))
     return out
 
 

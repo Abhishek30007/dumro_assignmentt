@@ -7,9 +7,9 @@ PERMS = ("task:execute",)
 
 
 def cand(agent_id, caps=("author",), owner=None, T=0.5, E=0.0, R=0.5, S=0.5, status="active", breaker=False,
-         perms=PERMS, successes=0):
+         perms=PERMS, successes=0, created=0.0):
     return Candidate(agent_id, agent_id, owner or f"owner:{agent_id}", caps, perms, status, breaker, T, E, R, S,
-                     successes)
+                     successes, created)
 
 
 def by_id(rationale):
@@ -73,6 +73,27 @@ def test_ties_are_deterministic():
     cands = [cand("b", successes=2), cand("a", successes=2), cand("c", successes=3)]
     assert discovery.rank(cands, Request("author", "r"), 0.45)["selected"] == "c"
     assert discovery.rank(cands[:2], Request("author", "r"), 0.45)["selected"] == "a"
+
+
+def test_standard_ties_go_to_the_earliest_registered():
+    cands = [cand("zzz-early", created=1.0), cand("aaa-late", created=2.0)]
+    assert discovery.rank(cands, Request("author", "r"), 0.45)["selected"] == "zzz-early"
+
+
+def test_probation_ties_go_to_the_most_recently_registered_newcomer():
+    """Regression: an idle backup (e.g. Juno, 0 author successes, seeded first) must not take the slot from a newly
+    registered agent such as SloppyAuthor, and nobody has to be paused for that."""
+    juno = cand("aaa-juno", T=0.5, E=0.2, R=1.0, successes=0, created=100.0)    # higher score, older
+    sloppy = cand("zzz-sloppy", T=0.5, successes=0, created=500.0)
+    nova = cand("mmm-nova", T=0.5, successes=0, created=400.0)
+    r = discovery.rank([juno, nova, sloppy], Request("author", "r", probation_slot_open=True), 0.45)
+    assert r["mode"] == "probation" and r["selected"] == "zzz-sloppy"
+    same_time = [cand("bbb", created=7.0), cand("aaa", created=7.0)]
+    assert discovery.rank(same_time, Request("author", "r", probation_slot_open=True), 0.45)["selected"] == "aaa"
+    # Fewest successes still comes first: a 1-success newer agent loses to a 0-success older one.
+    newer_but_proven = cand("ccc", successes=1, created=900.0)
+    assert discovery.rank([juno, newer_but_proven], Request("author", "r", probation_slot_open=True),
+                          0.45)["selected"] == "aaa-juno"
 
 
 def test_nobody_eligible_selects_none():

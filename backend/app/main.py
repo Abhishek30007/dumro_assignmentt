@@ -1,4 +1,4 @@
-"""FastAPI app: identity, signed messages, discovery, reviews, reputation, audit, operator boundary.
+"""FastAPI app: identity, signed messages, discovery, reviews, reputation, runs, governance, audit.
 
 Start (PowerShell, from backend\\):  python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
 """
@@ -9,18 +9,18 @@ import json
 import os
 import secrets
 import sqlite3
-import time
+import threading
+import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import audit, crypto, db, discovery, registry, reviews, seed, trust
-from .config import load_params
+from . import audit, control, crypto, db, llm, matchmaker, pipeline, registry, reviews, seed, trust
+from .config import Params, load_params
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "runtime"
 MAX_PAYLOAD_BYTES = 8192
@@ -53,11 +53,26 @@ class Adjustment(BaseModel):
     reason: str = Field(min_length=1, max_length=200)
 
 
-def create_app(data_dir: Path | None = None) -> FastAPI:
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    topic: str
+    stakes: str = Field(default="standard", pattern="^(standard|probation)$")
+    batch_count: int = Field(default=1, ge=1, le=3)
+    probation_skill: str = Field(default="author", pattern="^(research|author|verify)$")
+
+
+def _spawn(fn: Callable[..., Any], *args: Any) -> threading.Thread:
+    t = threading.Thread(target=fn, args=args, daemon=True)
+    t.start()
+    return t
+
+
+def create_app(data_dir: Path | None = None, params: Params | None = None, auto_resume: bool = True) -> FastAPI:
+    """`auto_resume` restarts unfinished runs in the background, picking up from their last accepted step."""
     data_dir = Path(data_dir or os.environ.get("AGENTMESH_DATA_DIR") or DEFAULT_DATA_DIR)
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "agentmesh.db"
-    params = load_params()
+    params = params or load_params()
 
     conn = db.connect(db_path)
     db.init_schema(conn)
@@ -69,12 +84,21 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     operator_token = secrets.token_urlsafe(32)
     (data_dir / "operator_token").write_text(operator_token, encoding="ascii")
 
-    app = FastAPI(title="AgentMesh", version="0.2.0")
+    env = pipeline.Env(db_path, data_dir / "keys", params, server_key, pipeline.load_corpus(),
+                       llm.config_from_env(dict(os.environ)))
+
+    app = FastAPI(title="AgentMesh", version="0.3.0")
     app.state.db_path = db_path
     app.state.data_dir = data_dir
     app.state.operator_token = operator_token
     app.state.params = params
     app.state.server_key = server_key
+    app.state.pipeline = env
+    # Held open for the app's lifetime. Otherwise each request closes the last connection, and SQLite then
+    # checkpoints and deletes the WAL file every time.
+    app.state.keepalive = db.connect(db_path)
+    if auto_resume:
+        _spawn(pipeline.resume_unfinished, env)
 
     def get_conn() -> Iterator[sqlite3.Connection]:
         c = db.connect(db_path)
@@ -108,16 +132,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     def handle_signed(conn: sqlite3.Connection, envelope: Envelope, allowed: frozenset[str], route: str,
                       on_accept: Handler) -> JSONResponse:
-        """Authenticate, then run `on_accept` in the same transaction. Its (status, body) is committed either way,
-        so a rejected review is still stored as evidence."""
-        env = envelope.model_dump()
         try:
-            with db.transaction(conn):
-                agent = registry.authenticate(conn, env, allowed, crypto.utc_now())
-                status, result = on_accept(conn, agent, env)
-        except registry.Rejected as rej:
-            ev = registry.record_rejection(conn, rej, route, params)
-            raise HTTPException(rej.status, {"reason": rej.reason, "audit_seq": ev["seq"]}) from None
+            status, result = registry.call_signed(conn, envelope.model_dump(), allowed, route, on_accept, params)
+        except registry.SignedCallRejected as rej:
+            raise HTTPException(rej.status, {"reason": rej.reason, "audit_seq": rej.audit_seq}) from None
         return JSONResponse(result, status_code=status)
 
     def accept_message(conn: sqlite3.Connection, agent: dict[str, Any], env: dict[str, Any]) -> tuple[int, dict]:
@@ -127,45 +145,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                           actor_id=agent["agent_id"])
         return 200, {"accepted": True, "sender_id": agent["agent_id"], "audit_seq": ev["seq"]}
 
-    def run_discovery(conn: sqlite3.Connection, agent: dict[str, Any], env: dict[str, Any]) -> tuple[int, dict]:
-        payload, requester = env["payload"], agent["agent_id"]
-        capability, run_id, step_index = payload.get("capability"), payload.get("run_id"), payload.get("step_index")
-        if capability not in registry.CAPABILITIES:
-            return 422, {"reason": f"capability must be one of {sorted(registry.CAPABILITIES)}"}
-        if step_index is not None and (not isinstance(step_index, int) or isinstance(step_index, bool)):
-            return 422, {"reason": "step_index must be an integer"}
-        participants, slot_open = {requester}, False
-        if run_id is not None:
-            run = conn.execute("SELECT stakes FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            if run is None:
-                return 404, {"reason": "unknown run_id"}
-            participants |= {r[0] for r in conn.execute("SELECT agent_id FROM attempts WHERE run_id = ?", (run_id,))}
-            participants |= {r[0] for r in conn.execute(
-                "SELECT selected_id FROM discoveries WHERE run_id = ? AND selected_id IS NOT NULL", (run_id,))}
-            # One newcomer step per probation run. Once used, every later pick (including failover) is standard.
-            slot_open = run["stakes"] == "probation" and conn.execute(
-                "SELECT 1 FROM discoveries WHERE run_id = ? AND mode = 'probation'", (run_id,)).fetchone() is None
-        owners = tuple(sorted({r[0] for r in conn.execute(
-            f"SELECT owner_principal FROM agents WHERE agent_id IN ({','.join('?' * len(participants))})",
-            sorted(participants))}))
-        t0 = time.perf_counter()
-        cands = trust.candidates(conn, capability, params, time.time())
-        req = discovery.Request(capability, requester, tuple(sorted(participants)), owners, slot_open)
-        rationale = discovery.rank(cands, req, params.trust_threshold, params.probation_max_successes)
-        latency_ms = (time.perf_counter() - t0) * 1000
-        inputs = {"request": asdict(req), "candidates": [asdict(c) for c in cands], "params": asdict(params)}
-        cur = conn.execute(
-            "INSERT INTO discoveries (run_id, step_index, requester_id, capability, mode, selected_id, inputs_json, "
-            "rationale_json, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (run_id, step_index, requester, capability, rationale["mode"], rationale["selected"],
-             crypto.canonical_json(inputs).decode(), crypto.canonical_json(rationale).decode(), latency_ms,
-             crypto.utc_now().isoformat()))
-        audit.append(conn, "DISCOVERY", {
-            "discovery_id": cur.lastrowid, "capability": capability, "mode": rationale["mode"],
-            "selected": rationale["selected"],
-            "excluded": {c["agent_id"]: c["reasons"] for c in rationale["candidates"] if c["reasons"]}},
-            actor_id=requester, run_id=run_id)
-        return 200, {"discovery_id": cur.lastrowid, "latency_ms": round(latency_ms, 3), **rationale}
+    def run_discovery(conn: sqlite3.Connection, agent: dict[str, Any], env_: dict[str, Any]) -> tuple[int, dict]:
+        return matchmaker.discover(conn, agent["agent_id"], env_["payload"], params)
 
     def accept_review(conn: sqlite3.Connection, agent: dict[str, Any], env: dict[str, Any]) -> tuple[int, dict]:
         return reviews.submit_review(conn, server_pub, agent["agent_id"], env["payload"], params)
@@ -175,7 +156,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         count = conn.execute("SELECT COUNT(*) AS n FROM agents").fetchone()["n"]
         head = conn.execute("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
         return {"status": "ok", "llm_mode": os.environ.get("LLM_MODE", "local"), "agents": count,
-                "audit_head": head["event_hash"] if head else audit.GENESIS_HASH, "server_public_key": server_pub}
+                "audit_head": head["event_hash"] if head else audit.GENESIS_HASH, "server_public_key": server_pub,
+                "llm_enabled": env.llm_cfg.enabled, "kill_switch": "on" if control.kill_switch_on(conn) else "off"}
 
     @app.get("/agents")
     def agents(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
@@ -241,6 +223,105 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except ValueError as err:
             raise HTTPException(422, str(err)) from None
         result["reputation"] = next(a for a in trust.snapshot(conn, params) if a["agent_id"] == adj.agent_id)
+        return result
+
+    # ---------- Runs ----------
+
+    def _execute_batch(run_ids: list[str]) -> None:
+        for run_id in run_ids:
+            pipeline.execute(env, run_id)
+
+    @app.get("/topics")
+    def topics() -> dict[str, str]:
+        return {k: v["title"] for k, v in sorted(env.corpus.items())}
+
+    @app.post("/runs", status_code=202)
+    def create_runs(request: Request, body: Any = Body(None), wait: bool = False,
+                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. Probation runs may be batched (1-3) so a judge can watch the handover in one click.
+        `wait=true` runs them before answering (tests and scripts); otherwise they run in the background."""
+        require_operator(conn, request, body, "POST /runs")
+        try:
+            req = RunRequest.model_validate(body)
+        except ValidationError as err:
+            raise HTTPException(422, err.errors(include_url=False, include_context=False)) from None
+        if req.batch_count > 1 and req.stakes != "probation":
+            raise HTTPException(422, "batch_count above 1 is only for probation runs")
+        batch_id = uuid.uuid4().hex if req.batch_count > 1 else None
+        try:
+            run_ids = [pipeline.create_run(env, req.topic, req.stakes, req.probation_skill, batch_id)
+                       for _ in range(req.batch_count)]
+        except ValueError as err:
+            raise HTTPException(422, str(err)) from None
+        if wait:
+            _execute_batch(run_ids)
+        else:
+            _spawn(_execute_batch, run_ids)
+        statuses = {r: conn.execute("SELECT status FROM runs WHERE run_id = ?", (r,)).fetchone()[0] for r in run_ids}
+        return {"run_ids": run_ids, "statuses": statuses}
+
+    @app.get("/runs/{run_id}")
+    def get_run(run_id: str, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        run = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if run is None:
+            raise HTTPException(404, "unknown run")
+        steps = [dict(r) for r in conn.execute("SELECT * FROM steps WHERE run_id = ? ORDER BY step_index", (run_id,))]
+        attempts = [{**{k: r[k] for k in r.keys() if k != "output_json"},
+                     "output": json.loads(r["output_json"]) if r["output_json"] else None}
+                    for r in conn.execute("SELECT * FROM attempts WHERE run_id = ? ORDER BY created_ts", (run_id,))]
+        found = [{"step_index": r["step_index"], "requester_id": r["requester_id"], "mode": r["mode"],
+                  "selected_id": r["selected_id"], "rationale": json.loads(r["rationale_json"])}
+                 for r in conn.execute("SELECT * FROM discoveries WHERE run_id = ? ORDER BY id", (run_id,))]
+        out = dict(run)
+        out["result"] = json.loads(out.pop("result_json")) if run["result_json"] else None
+        return {**out, "steps": steps, "attempts": attempts, "discoveries": found}
+
+    @app.post("/runs/{run_id}/resume")
+    def resume_run(run_id: str, request: Request, body: Any = Body(None),
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        require_operator(conn, request, body, "POST /runs/{id}/resume")
+        if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+            raise HTTPException(404, "unknown run")
+        return {"run_id": run_id, "status": pipeline.execute(env, run_id)}
+
+    @app.post("/demo/bootstrap")
+    def demo_bootstrap(request: Request, body: Any = Body(None),
+                       conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. Two real standard runs, so starting reputation is earned, not typed in."""
+        require_operator(conn, request, body, "POST /demo/bootstrap")
+        run_ids = pipeline.bootstrap(env, 2)
+        return {"run_ids": run_ids,
+                "statuses": {r: conn.execute("SELECT status FROM runs WHERE run_id = ?", (r,)).fetchone()[0]
+                             for r in run_ids}}
+
+    # ---------- Governance ----------
+
+    @app.post("/agents/{agent_id}/{action}")
+    def agent_action(agent_id: str, action: Literal["pause", "resume", "terminate", "unquarantine"],
+                     request: Request, body: Any = Body(None),
+                     conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        require_operator(conn, request, body, f"POST /agents/{{id}}/{action}")
+        try:
+            return control.set_agent_status(conn, agent_id, action)
+        except KeyError:
+            raise HTTPException(404, "unknown agent") from None
+        except ValueError as err:
+            raise HTTPException(409, str(err)) from None
+
+    @app.post("/governance/kill-switch")
+    def kill_switch(request: Request, body: Any = Body(None),
+                    conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        require_operator(conn, request, body, "POST /governance/kill-switch")
+        return control.set_kill_switch(conn, True)
+
+    @app.post("/governance/reset-kill-switch")
+    def reset_kill_switch(request: Request, body: Any = Body(None),
+                          conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. Halted runs resume in the background from their last accepted step."""
+        require_operator(conn, request, body, "POST /governance/reset-kill-switch")
+        result = control.set_kill_switch(conn, False)
+        if result["resumed_runs"]:
+            _spawn(_execute_batch, result["resumed_runs"])
         return result
 
     return app

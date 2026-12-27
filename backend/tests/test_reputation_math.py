@@ -156,9 +156,11 @@ def test_outsider_who_signed_into_the_ring_or_shares_its_owner_is_penalised():
 
 # ---------- Purity (C1) ----------
 
-@pytest.mark.parametrize("module", ["reputation.py", "discovery.py"])
+@pytest.mark.parametrize("module", ["crypto.py", "reputation.py", "discovery.py", "verifier.py", "governance.py"])
 def test_math_modules_are_pure(module):
     tree = ast.parse((pathlib.Path(__file__).parent.parent / "app" / module).read_text(encoding="utf-8"))
     imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     imported |= {(n.module or "").split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert not imported & {"sqlite3", "fastapi", "starlette", "httpx", "db", "trust", "audit"}, imported
+    calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert not calls & {"eval", "exec", "compile", "__import__", "open"}, calls

@@ -50,7 +50,7 @@ Starting reputation is **earned, not typed in**: demo reset runs 2 real bootstra
 | `agent_permissions` | (agent_id, permission) PK. What the network **granted**, not what the card asks for |
 | `nonces` | (sender_id, nonce) PK, expires_at |
 | `skill_evidence` | id, agent_id, skill, kind (`success`, `penalty`), weight, run_id, created_at |
-| `runs` | run_id PK, topic, stakes (`standard`, `probation`), status, created_at |
+| `runs` | run_id PK, topic, stakes (`standard`, `probation`), probation_skill, batch_id, status, reworks, result_json, error, created_at |
 | `steps` | `idempotency_key` = `task_id:step_index` PK, capability, status, accepted_attempt_id |
 | `attempts` | attempt_id PK, idempotency_key, agent_id, status, output_json, latency_ms, error |
 | `discoveries` | id, run_id, step_index, requester_id, inputs_json, rationale_json, latency_ms |
@@ -153,8 +153,8 @@ Score = 0.50*T_skill + 0.25*E_global + 0.15*R_availability + 0.10*S_latency
 ```
 
 R is the success rate over the last 20 attempts. S = 2000 / (2000 + median latency in ms) over the last 20
-accepted attempts. Both are 0.5 with no data. Ties go to more verified successes, then the lower `agent_id`.
-Agents cannot declare either.
+accepted attempts. Both are 0.5 with no data. Standard ties go to more verified successes, then the earliest
+registered, then the lower `agent_id`. Agents cannot declare any input.
 
 **Filters, each with a recorded reason:** capability, permissions, active status, breaker closed, `T >= 0.45`, not
 already in this run, and for a verifier, a different owner from the author.
@@ -163,14 +163,16 @@ already in this run, and for a verifier, a different owner from the author.
 signs one for a verifier. The registry does the ranking, so an author cannot hand-pick a friendly verifier.
 
 **Probation.** A run marked `probation` gives **one** step to the eligible agent with the **fewest** verified
-successes in that skill, provided it has fewer than 3 (ties by score). "Fewest" matters: after 2 bootstrap tasks the
+successes in that skill, provided it has fewer than 3 (ties go to the most recently registered, then the lower `agent_id`). "Fewest" matters: after 2 bootstrap tasks the
 team itself has fewer than 3, and would otherwise win the slot on score. The others are chosen normally. If that newcomer fails the step (bad work, timeout, crash, stop),
 **failover uses standard discovery**: the highest-scoring eligible agent, so a failed newcomer is always replaced
 by a proven one, never by another newcomer.
 
 **Batch probation runs.** `POST /runs` accepts `batch_count` (1 to 3, default 1) for `probation` runs only. The
 runs execute one after another through the normal pipeline, each with its own `run_id`, so a judge can watch the
-handover in the table below with one click ("Run 3 Probation Tasks" in Section 6). One-by-one runs stay available.
+handover in the table below with one click ("Run 3 Probation Tasks" in Section 6). Inside a batch, the newcomer that
+passed the previous run keeps the slot; otherwise "fewest successes" would hand the next run to the idle backup.
+One-by-one runs stay available.
 
 This also settles a conflict in the brief, where newcomers must not beat proven agents but a new agent must visibly
 take over. Checked with the formula (team has 2 bootstrap tasks, R = 1 for proven agents, S = 0.5):
@@ -194,6 +196,9 @@ after verify: platform re-runs the checks -> receipts -> evidence -> reviews
 
 - **Guard** reads agent status and kill switch from SQLite. The second guard shares a transaction with the write,
   so a stop pressed mid-step always wins and late output is discarded.
+- **Stopped after delivering:** if an agent is paused before it can sign the next request, its step is given back and
+  another agent redoes it.
+- **One worker per run:** a second `execute` on the same run waits for the first.
 - **Retries:** crashes and timeouts get 2 tries with exponential backoff. The breaker opens after 2 failures in a
   row. Bad work is never retried with the same agent.
 - **Restart:** unfinished runs resume from the last accepted step.
@@ -239,7 +244,8 @@ judge can note down earlier.
 | `POST /discover`, `/messages`, `/reviews` | signed envelope + permission |
 | `POST /reputation/adjust` | operator only; a signed agent envelope or `X-Agent-Id` gets 403 + `SECURITY_VIOLATION` |
 | `POST /runs` | operator; `{topic, stakes, batch_count}`; `batch_count` 1 to 3, probation only |
-| `POST /agents/{id}/pause`, `/resume`, `/terminate` | operator |
+| `POST /agents/{id}/pause`, `/resume`, `/terminate`, `/unquarantine` | operator |
+| `POST /runs/{id}/resume` | operator |
 | `POST /governance/kill-switch`, `/governance/reset-kill-switch` | operator |
 | `POST /attacks/impersonation`, `/fake-reviews`, `/bad-work`, `/sleeper-edge`, `/rbac-probe` | operator |
 | `POST /replay/simulate`, `/demo/reset` | operator |

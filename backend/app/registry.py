@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -259,3 +260,23 @@ def proven_signer(conn: sqlite3.Connection, envelope: dict[str, Any]) -> str | N
     except KeyError:
         return None
     return sender if row and crypto.verify(row["public_key"], body, envelope["signature"]) else None
+
+
+class SignedCallRejected(Exception):
+    def __init__(self, status: int, reason: str, audit_seq: int):
+        super().__init__(reason)
+        self.status, self.reason, self.audit_seq = status, reason, audit_seq
+
+
+def call_signed(conn: sqlite3.Connection, envelope: dict[str, Any], allowed: frozenset[str], route: str,
+                on_accept: Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]],
+                params: Params) -> tuple[int, dict[str, Any]]:
+    """Authenticate, then run `on_accept(conn, agent, envelope)` in the same transaction; its result is committed
+    whatever the status, so a rejected review is still stored. Used by HTTP routes and the in-process pipeline."""
+    try:
+        with db.transaction(conn):
+            agent = authenticate(conn, envelope, allowed, crypto.utc_now())
+            return on_accept(conn, agent, envelope)
+    except Rejected as rej:
+        ev = record_rejection(conn, rej, route, params)
+        raise SignedCallRejected(rej.status, rej.reason, ev["seq"]) from None

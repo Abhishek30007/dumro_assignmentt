@@ -3,7 +3,10 @@
     Score = 0.50*T_skill + 0.25*E_global + 0.15*R_availability + 0.10*S_latency
 
 Every candidate comes back with its score parts and, if excluded, every reason. Agents cannot declare any input.
-Ties go to more verified successes, then the lower agent_id, so the result is deterministic.
+Standard ties go to more verified successes, then the earliest registered, then the lower agent_id.
+The probation slot goes to the newcomer with the fewest verified successes; ties go to the most recently
+registered, then the lower agent_id. Both orders are deterministic. Within one batch of probation runs, the
+newcomer that passed the previous run keeps the slot, so a batch is one agent's probation from start to finish.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ class Candidate:
     R: float
     S: float
     verified_successes: int     # in the requested skill
+    created_ts: float = 0.0     # registration time, unix seconds
 
 
 @dataclass(frozen=True)
@@ -38,7 +42,9 @@ class Request:
     requester_id: str
     run_participants: tuple[str, ...] = ()        # agents already working in this run (requester included)
     participant_owners: tuple[str, ...] = ()      # their owners, for verifier independence
+    failed_this_step: tuple[str, ...] = ()        # rejected, crashed, timed out or discarded on this very step
     probation_slot_open: bool = False             # probation run whose single newcomer step is not used yet
+    probation_incumbent: str | None = None        # newcomer that passed the previous run of the same batch
 
 
 @dataclass
@@ -50,6 +56,7 @@ class Scored:
     score: float
     verified_successes: int
     newcomer: bool
+    created_ts: float
     reasons: list[str] = field(default_factory=list)
 
     @property
@@ -77,13 +84,19 @@ def exclusion_reasons(c: Candidate, req: Request, threshold: float) -> list[str]
         reasons.append(f"skill trust {c.T:.3f} below threshold {threshold:.2f}")
     if c.agent_id in req.run_participants:
         reasons.append("already in this run")
+    if c.agent_id in req.failed_this_step:
+        reasons.append("already failed this step")
     if req.capability == "verify" and c.owner in req.participant_owners:
         reasons.append(f"shares owner {c.owner} with an agent in this run")
     return reasons
 
 
-def _rank_key(s: Scored) -> tuple[float, int, str]:
-    return (-s.score, -s.verified_successes, s.agent_id)
+def _rank_key(s: Scored) -> tuple[float, int, float, str]:
+    return (-s.score, -s.verified_successes, s.created_ts, s.agent_id)
+
+
+def _probation_key(s: Scored, incumbent: str | None) -> tuple[bool, int, float, str]:
+    return (s.agent_id != incumbent, s.verified_successes, -s.created_ts, s.agent_id)
 
 
 def rank(candidates: Sequence[Candidate], req: Request, threshold: float,
@@ -93,13 +106,13 @@ def rank(candidates: Sequence[Candidate], req: Request, threshold: float,
     for c in candidates:
         parts, weighted, total = score(c)
         scored.append(Scored(c.agent_id, c.name, parts, weighted, total, c.verified_successes,
-                             c.verified_successes < probation_max_successes,
+                             c.verified_successes < probation_max_successes, c.created_ts,
                              exclusion_reasons(c, req, threshold)))
     scored.sort(key=_rank_key)
     eligible = [s for s in scored if s.eligible]
-    # The probation slot goes to the least-proven eligible newcomer. Without this, team agents with 1-2 bootstrap
-    # successes would count as "newcomers" and win the slot on score, so a real newcomer would never get it.
-    newcomers = sorted((s for s in eligible if s.newcomer), key=lambda s: (s.verified_successes, *_rank_key(s)))
+    # The probation slot goes to the least-proven eligible newcomer, newest first. Without this, team agents with
+    # 1-2 bootstrap successes, or an idle backup, would win the slot and a real newcomer would never get work.
+    newcomers = sorted((s for s in eligible if s.newcomer), key=lambda s: _probation_key(s, req.probation_incumbent))
 
     if req.probation_slot_open and newcomers:
         mode, pool = "probation", newcomers

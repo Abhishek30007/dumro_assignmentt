@@ -14,7 +14,7 @@ def _new_run(ctx, stakes="standard"):
     run_id = secrets.token_hex(8)
     c = ctx.conn()
     with db.transaction(c):
-        c.execute("INSERT INTO runs VALUES (?, 'topic', ?, 'running', 'now')", (run_id, stakes))
+        c.execute("INSERT INTO runs (run_id, topic, stakes, status, created_at) VALUES (?, 'topic', ?, 'running', 'now')", (run_id, stakes))
     c.close()
     return run_id
 
@@ -87,7 +87,6 @@ def test_probation_run_gives_one_step_to_a_newcomer_then_standard(ctx):
     ctx.complete_run(TEAM)
     ctx.complete_run(TEAM)
     ctx.register("Nova-Author", owner="owner:nova", capabilities=["author"])
-    ctx.set_status("Juno-Backup", "paused")   # Juno has 0 author successes, so it is a newcomer too
     standard = ctx.discover("Atlas-Researcher", "author", _new_run(ctx))
     assert standard.json()["selected"] == ctx.agent_id("Quill-Author")
 
@@ -95,6 +94,10 @@ def test_probation_run_gives_one_step_to_a_newcomer_then_standard(ctx):
     first = ctx.discover("Atlas-Researcher", "author", run_id).json()
     assert first["mode"] == "probation" and first["selected"] == ctx.agent_id("Nova-Author")
     # Nova fails; failover in the same run is standard and goes to the proven agent, never another newcomer.
+    c = ctx.conn()
+    with db.transaction(c):
+        trust.record_attempt(c, ctx.agent_id("Nova-Author"), "rejected", ctx.app.state.params, run_id=run_id)
+    c.close()
     ctx.register("Other-Newbie", owner="owner:other", capabilities=["author"])
     failover = ctx.discover("Atlas-Researcher", "author", run_id).json()
     assert failover["mode"] == "standard" and failover["selected"] == ctx.agent_id("Quill-Author")
