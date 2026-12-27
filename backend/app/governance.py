@@ -7,6 +7,8 @@ discarded.
 
 from __future__ import annotations
 
+KILL_REASON = "kill switch is on"
+
 # action -> (statuses it may start from, resulting status)
 TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
     "pause": (frozenset({"active"}), "paused"),
@@ -29,7 +31,7 @@ def transition(current: str, action: str) -> str:
 def may_work(agent_status: str | None, kill_switch_on: bool) -> tuple[bool, str]:
     """(allowed, reason). The kill switch beats everything; then the agent must exist and be active."""
     if kill_switch_on:
-        return False, "kill switch is on"
+        return False, KILL_REASON
     if agent_status is None:
         return False, "agent not registered"
     if agent_status != "active":

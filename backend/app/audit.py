@@ -89,7 +89,7 @@ def verify_chain(events: list[dict[str, Any]], expected_head: str | None = None)
     checked = expected_seq - 1
     if expected_head is not None and expected_head != prev_hash and \
             expected_head not in {ev["event_hash"] for ev in events}:
-        return ChainReport(False, checked, prev_hash, None, "expected_head not found: chain was cut or rewritten")
+        return ChainReport(False, checked, prev_hash, None, "the noted hash is not in the log, so the log was cut or rewritten")
     return ChainReport(True, checked, prev_hash)
 
 

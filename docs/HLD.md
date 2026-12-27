@@ -205,6 +205,7 @@ after verify: platform re-runs the checks -> receipts -> evidence -> reviews
   row. Bad work is never retried with the same agent.
 - **Restart:** unfinished runs resume from the last accepted step.
 - **Kill switch:** runs become `halted` and resume only when an operator resets it.
+  Work discarded by the kill switch is not the agent's fault: the same agent may take the step again.
 - **Demo pacing:** `STEP_DELAY_MS` slows steps so a person can press stop. Metrics exclude it.
 
 **Verifier checks:** schema; every cited snippet exists and shares enough keywords with its claim; answers are

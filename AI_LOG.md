@@ -160,3 +160,20 @@ Template:
     is simpler and cannot miss an event or show one that was rolled back. The cost is up to 0.2 s of delay.
 - **Choices:** the demo reset never erases the audit log. Metrics with no data show nothing rather than a placeholder.
 - **Evidence:** 205 passed, 0 failed. `/discover` with 50 agents, n=60: scoring p95 14.3 ms.
+
+## Section 6: Judge UI
+
+- **Used AI for:** the whole React UI (four tabs, control bar, live event hook). Every number comes from the API.
+- **Checked by:** driving Chrome against a live backend: run, probation batch, register, pause, resume, terminate, lift
+  quarantine, stop and allow, reset, all five attacks, replay slider, rule sliders, log filter and verify. Also stopped
+  the backend mid-session to see the error state and reconnect. Phone width checked in a 390 px frame. There are no
+  automated UI tests.
+- **Got wrong or assumed wrongly:**
+  - **Pressing stop used up agents (backend bug from Section 3).** Work thrown away by the kill switch counted as a failed
+    try, so after a resume the same agent was skipped for that step, and a newcomer lost its probation slot. Watching a
+    stopped run resume in the UI showed it; 205 tests had not. Fixed, with 2 new tests.
+  - That fix made the UI wrong in turn: one agent chosen twice for a step showed its last result on both rows.
+  - The first layout overflowed by 16 px at phone width, and the audit badge kept saying "intact" after new events.
+  - "The log was changed" was shown for a mistyped hash, which claims too much. It now says the check failed and why.
+- **Evidence:** 207 passed, 0 failed; `npm run build` passes. `/discover` with 50 agents, n=60: scoring p95 13.0 ms,
+  full request p95 49.4 ms, which is close to the 50 ms goal on this PC.

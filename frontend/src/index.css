@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Schibsted Grotesk Variable", system-ui, sans-serif;
+  --color-page: #eef2fa;
+  --color-ink: #14213d;
+  --color-soft: #55617d;
+  --color-line: #d3dbea;
+  --color-blue: #1d49d8;
+  --color-wash: #e3eafc;
+  --color-sun: #f5b82e;
+  --color-good: #08703f;
+  --color-bad: #b3261e;
+  --color-bad-wash: #fbe9e7;
+}
+
+body {
+  background: var(--color-page);
+  color: var(--color-ink);
+}
+
+:focus-visible {
+  outline: 3px solid var(--color-sun);
+  outline-offset: 2px;
+}
+
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}

@@ -140,8 +140,8 @@ def _halt(conn: sqlite3.Connection, run_id: str) -> bool:
     with db.transaction(conn):
         if not control.kill_switch_on(conn):
             return False
-        conn.execute("UPDATE runs SET status = 'halted', error = 'kill switch is on' WHERE run_id = ?", (run_id,))
-        audit.append(conn, "RUN_HALTED", {"reason": "kill switch is on"}, run_id=run_id)
+        conn.execute("UPDATE runs SET status = 'halted', error = ? WHERE run_id = ?", (governance.KILL_REASON, run_id))
+        audit.append(conn, "RUN_HALTED", {"reason": governance.KILL_REASON}, run_id=run_id)
     return True
 
 

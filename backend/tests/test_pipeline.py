@@ -147,6 +147,25 @@ def test_kill_switch_mid_step_halts_and_reset_resumes(ctx, step, name):
     assert_one_accepted_result_per_step(ctx, ctx.client.get(f"/runs/{run['run_id']}").json())
 
 
+@pytest.mark.parametrize("stakes", ["standard", "probation"])
+def test_stopping_the_same_step_again_and_again_never_uses_up_the_agents(ctx, stakes):
+    ctx.register("Nova-Author", owner="owner:nova")
+    author = "Nova-Author" if stakes == "probation" else "Quill-Author"
+    env = ctx.app.state.pipeline
+    behave(ctx, author, during(lambda: ctx.op("/governance/kill-switch"), once=False))
+    run = ctx.run(stakes=stakes)
+    for _ in range(3):
+        assert run["status"] == "halted"
+        ctx.op("/governance/reset-kill-switch")
+        pipeline.execute(env, run["run_id"])
+        run = ctx.client.get(f"/runs/{run['run_id']}").json()
+    behave(ctx, author, "honest")
+    ctx.op("/governance/reset-kill-switch")
+    pipeline.execute(env, run["run_id"])
+    run = ctx.client.get(f"/runs/{run['run_id']}").json()
+    assert run["status"] == "completed" and names(ctx, run["result"]["team"])[1] == author
+
+
 def test_kill_switch_reset_before_the_worker_notices_does_not_strand_the_run(ctx, monkeypatch):
     """The reset lands between the guard that saw the switch and the write that marks the run halted."""
     from app import control

@@ -11,11 +11,13 @@ import time
 from dataclasses import asdict
 from typing import Any
 
-from . import audit, crypto, discovery, registry, trust
+from . import audit, crypto, discovery, governance, registry, trust
 from .config import Params
 
 INTAKE = "intake"  # the platform's intake service; it finds the researcher for step 0
 FAILED_STATUSES = ("rejected", "timeout", "crashed", "discarded")
+# Work thrown away by the kill switch is not the agent's failure, so the same agent may take the step up again.
+OWN_FAULT = "COALESCE(a.error, '') != ?"
 
 
 def _batch_incumbent(conn: sqlite3.Connection, batch_id: str, skill: str) -> str | None:
@@ -49,14 +51,14 @@ def discover(conn: sqlite3.Connection, requester: str, payload: dict[str, Any], 
             "AND status NOT IN ('superseded', 'discarded')", (run_id, key, key))}
         if key:
             failed = {r[0] for r in conn.execute(
-                f"SELECT agent_id FROM attempts WHERE idempotency_key = ? AND status IN "
-                f"({','.join('?' * len(FAILED_STATUSES))})", (key, *FAILED_STATUSES))}
+                f"SELECT agent_id FROM attempts a WHERE idempotency_key = ? AND {OWN_FAULT} AND status IN "
+                f"({','.join('?' * len(FAILED_STATUSES))})", (key, governance.KILL_REASON, *FAILED_STATUSES))}
         # One newcomer step per probation run, in its probation skill. The slot is used once the chosen newcomer has
         # attempted work, not when someone merely asks: otherwise any agent could burn it by calling /discover.
         slot_open = (run["stakes"] == "probation" and capability == (run["probation_skill"] or "author")
                      and conn.execute("SELECT 1 FROM discoveries d JOIN attempts a ON a.run_id = d.run_id "
-                                      "AND a.agent_id = d.selected_id WHERE d.run_id = ? AND d.mode = 'probation'",
-                                      (run_id,)).fetchone() is None)
+                                      f"AND a.agent_id = d.selected_id WHERE d.run_id = ? AND d.mode = 'probation' "
+                                      f"AND {OWN_FAULT}", (run_id, governance.KILL_REASON)).fetchone() is None)
         if slot_open and run["batch_id"]:
             incumbent = _batch_incumbent(conn, run["batch_id"], capability)
     owners = tuple(sorted({r[0] for r in conn.execute(
