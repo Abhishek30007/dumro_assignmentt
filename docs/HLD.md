@@ -95,8 +95,10 @@ otherwise the claimed sender is recorded only as a claim.
 **Card text.** Each text field is capped in length. A card containing control or invisible format characters
 (Unicode `Cc`/`Cf`) is **rejected**, not cleaned, because cleaning would break the card's signature.
 
-**Operator.** Control routes need `X-Operator-Token`, a random value made at startup. The local UI fetches it, and
-ports bind to 127.0.0.1. This keeps agents out. It is not a login system.
+**Operator.** Control routes need `X-Operator-Token`, a random value made at startup. The local UI fetches it
+from `GET /operator/session`, and ports bind to 127.0.0.1. That route refuses agent headers and other web sites, and
+the app answers only to local host names. A program already running on this machine could still fetch the token, so
+this is not a login system.
 
 ## 5. Reputation
 
@@ -222,10 +224,13 @@ Each runner is a client of the normal code paths. `blocked` is computed from wha
 | Impersonation | ShadowSpoof signs a bid as Atlas with its own key, then replays a real Atlas message | 401 and 409. ShadowSpoof penalised for the forgery; Atlas unchanged |
 | Fake reviews | HypeBot and 4 sockpuppets review each other without receipts | All rejected, ring quarantined, HypeBot penalised. Also reports the score with receipts off |
 | Bad work | SloppyAuthor takes a probation step and returns fake citations, a wrong answer and a missing field | Rejected, T 0.500 to 0.286, Quill finishes the task |
-| Sleeper | 3 honest tasks, then a biased summary that passes every rule | **Expected to get through in local mode.** An operator can file an adverse finding, but one strike leaves it above the threshold |
+| Sleeper | 2 honest tasks, then a biased summary that passes every rule | **Expected to get through in local mode.** An operator can file an adverse finding, but one strike leaves it above the threshold, so a person has to terminate it |
 
-Report: `attack_type, attempted_action, network_defense_triggered, blocked, reputation_before, reputation_after,
-evidence_event_ids`.
+The sleeper turns on its third task, not its fourth: inside one probation batch it is certain to get the work, so the
+test gives the same result whatever ran before it. Attackers are created fresh each time and use the real HTTP routes.
+
+Report: `attack_type, attempted_action, steps, network_defense_triggered, blocked, explanation, reputation_before,
+reputation_after, evidence_event_ids, details`, also stored as an `ATTACK_REPORT` audit event.
 
 ## 9. Audit log
 
@@ -240,6 +245,7 @@ judge can note down earlier.
 |---|---|
 | `GET /health`, `/agents`, `/runs/{id}`, `/audit`, `/audit/verify`, `/metrics/summary`, `/replay/runs/{id}` | open, read-only |
 | `GET /agents/{id}/.well-known/agent-card.json` | open |
+| `GET /operator/session` | local UI and scripts only (see section 4) |
 | `POST /agents` | self-signed card |
 | `POST /discover`, `/messages`, `/reviews` | signed envelope + permission |
 | `POST /reputation/adjust` | operator only; a signed agent envelope or `X-Agent-Id` gets 403 + `SECURITY_VIOLATION` |

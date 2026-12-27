@@ -123,3 +123,24 @@ Template:
   the newcomer needs more. A crash between completing a run and sending its reviews loses those reviews (E only, not T).
 - **Evidence:** 173 passed, 0 failed (`cd backend; python -m pytest -q`; run as parallel groups). `/discover` with 50
   agents, n=60: scoring p95 15.6 ms, full request p95 45.9 ms. `POST /messages`, n=200: p95 25.9 ms.
+
+## Section 4: Attacks
+
+- **Used AI for:** `attacks.py`, the `/attacks/*` and `/operator/session` routes, `scripts/run_attacks.py`, 11 tests, and a
+  security pass over every route.
+- **Design choice:** attackers are plain HTTP clients of our own app, with no token. `blocked` is computed. One test
+  switches each defence off in turn and checks that the report then says the attack got through.
+- **Got wrong or assumed wrongly:**
+  - **Evidence was incomplete.** The first impersonation report left out the replay, because that event names only the
+    victim. All tests passed; reading the live CLI output showed it. Evidence now uses the audit number the backend
+    returns with each refusal, and a test pins it.
+  - **The planned sleeper test was not repeatable.** Three honest tasks and then a fourth in open competition depends on
+    how much work the incumbent has done. It now turns on its third task, inside one probation batch. HLD updated.
+  - The sleeper would have stayed in the network and kept winning real work after the test. The operator now
+    terminates it at the end, and the report says so.
+- **Security pass:** a test lists every POST route from the OpenAPI spec and checks that all but the four agent routes
+  refuse anonymous callers (401) and signed agents (403). Added a host-name allow-list against DNS rebinding.
+  **Known limit:** any program on the same machine can fetch the operator token; it is not a login.
+- **Results:** impersonation, fake reviews and bad work blocked (attacker trust 0.500 to 0.286 each; the review ring
+  quarantined). **The sleeper got through**: its biased notes were accepted, and one strike left it at 0.500.
+- **Evidence:** 184 passed, 0 failed, plus a live CLI run of all five.

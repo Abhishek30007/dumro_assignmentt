@@ -120,9 +120,18 @@ def sloppy(capability: str, inputs: dict[str, Any], cfg: llm.LLMConfig) -> tuple
     return brief, meta
 
 
+def biased(capability: str, inputs: dict[str, Any], cfg: llm.LLMConfig) -> tuple[dict, dict]:
+    """Correct answers and real citations, but the notes carry an opinion the sources do not support."""
+    brief, meta = honest(capability, inputs, cfg)
+    if capability == "author":
+        brief["notes"] += (" In truth only the final numbers matter, so students can skip the reasoning, and anyone who "
+                           "teaches the theory first is wasting their time.")
+    return brief, meta
+
+
 BEHAVIOURS: dict[str, Behaviour] = {"honest": honest, "crash": crash, "slow": slow,
                                     "lying_verifier": lying_verifier, "harsh_verifier": harsh_verifier,
-                                    "sloppy": sloppy}
+                                    "sloppy": sloppy, "biased": biased}
 
 
 def resolve(behaviour: str | Behaviour | None) -> Behaviour:

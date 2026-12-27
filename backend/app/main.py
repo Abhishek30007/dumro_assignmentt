@@ -16,14 +16,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from . import audit, control, crypto, db, llm, matchmaker, pipeline, registry, reviews, seed, trust
+from . import attacks, audit, control, crypto, db, llm, matchmaker, pipeline, registry, reviews, seed, trust
 from .config import Params, load_params
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "runtime"
 MAX_PAYLOAD_BYTES = 8192
+# Local names only. Stops a web page from reaching the API through DNS rebinding.
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "testserver"]
 MESSAGE_ACTIONS = frozenset({"bid", "deliver", "read_corpus"})
 
 Handler = Callable[[sqlite3.Connection, dict[str, Any], dict[str, Any]], tuple[int, dict[str, Any]]]
@@ -88,6 +91,8 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
                        llm.config_from_env(dict(os.environ)))
 
     app = FastAPI(title="AgentMesh", version="0.3.0")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    attack_lock = threading.Lock()
     app.state.db_path = db_path
     app.state.data_dir = data_dir
     app.state.operator_token = operator_token
@@ -158,6 +163,19 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
         return {"status": "ok", "llm_mode": os.environ.get("LLM_MODE", "local"), "agents": count,
                 "audit_head": head["event_hash"] if head else audit.GENESIS_HASH, "server_public_key": server_pub,
                 "llm_enabled": env.llm_cfg.enabled, "kill_switch": "on" if control.kill_switch_on(conn) else "off"}
+
+    @app.get("/operator/session")
+    def operator_session(request: Request, conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, str]:
+        """Hands the token to the local UI and scripts. Not a login: it relies on the port being bound to 127.0.0.1.
+        Other web sites cannot read it (no CORS, and the browser's Sec-Fetch-Site header gives them away)."""
+        if request.headers.get("x-agent-id") or request.headers.get("sec-fetch-site", "none") not in (
+                "same-origin", "none"):
+            with db.transaction(conn):
+                audit.append(conn, "SECURITY_VIOLATION", {
+                    "reason": "operator session refused", "http_status": 403, "route": "GET /operator/session",
+                    "claimed_sender": request.headers.get("x-agent-id"), "attributed_signer": None})
+            raise HTTPException(403, "operator session is for the local UI only")
+        return {"token": operator_token}
 
     @app.get("/agents")
     def agents(conn: sqlite3.Connection = Depends(get_conn)) -> list[dict[str, Any]]:
@@ -293,6 +311,20 @@ def create_app(data_dir: Path | None = None, params: Params | None = None, auto_
         return {"run_ids": run_ids,
                 "statuses": {r: conn.execute("SELECT status FROM runs WHERE run_id = ?", (r,)).fetchone()[0]
                              for r in run_ids}}
+
+    # ---------- Attack arena ----------
+
+    @app.post("/attacks/{kind}")
+    def run_attack(kind: Literal["impersonation", "fake-reviews", "bad-work", "sleeper-edge", "rbac-probe"],
+                   request: Request, body: Any = Body(None),
+                   conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+        """Operator. One attack at a time; the attackers themselves get no privileges."""
+        require_operator(conn, request, body, f"POST /attacks/{kind}")
+        with attack_lock:
+            try:
+                return attacks.run_attack(app, env, kind)
+            except attacks.AttackNotPossible as err:
+                raise HTTPException(409, str(err)) from None
 
     # ---------- Governance ----------
 
