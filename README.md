@@ -21,6 +21,16 @@ docker compose up --build
 
 Open http://127.0.0.1:5173. Stop with `docker compose down`. Add `-v` to also erase the saved data.
 
+If Docker says a port is already in use, pick another one before starting:
+
+```powershell
+$env:BACKEND_PORT = "8010"; $env:AGENTMESH_URL = "http://127.0.0.1:8010"        # if 8000 is taken
+$env:UI_PORT = "5180"; $env:AGENTMESH_UI_URL = "http://127.0.0.1:5180"          # if 5173 is taken
+docker compose up --build
+```
+
+The `AGENTMESH_` values tell the scripts below where to look. Set them in the terminal that runs the scripts too.
+
 <details><summary>Without Docker (Python 3.11+ and Node 22)</summary>
 
 ```powershell

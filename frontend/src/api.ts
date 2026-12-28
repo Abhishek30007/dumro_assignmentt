@@ -68,12 +68,12 @@ async function request<T>(method: string, path: string, body?: unknown, token?: 
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new ApiError("Cannot reach the backend. Check that it is running on port 8000.");
+    throw new ApiError("Cannot reach the backend. Check that it is running.");
   }
   if (res.ok) return res.json();
   const detail = await res.json().then((j) => j.detail, () => null);
   const text = typeof detail === "string" ? detail : detail?.reason ?? detail?.[0]?.msg;
-  throw new ApiError(text ? `${text} (${res.status})` : `The backend answered ${res.status}. Check that it is running on port 8000.`);
+  throw new ApiError(text ? `${text} (${res.status})` : `The backend answered ${res.status}. Check that it is running.`);
 }
 
 export const get = <T,>(path: string) => request<T>("GET", path);

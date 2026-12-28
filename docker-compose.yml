@@ -5,7 +5,7 @@ name: agentmesh
 services:
   backend:
     build: ./backend
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:${BACKEND_PORT:-8000}:8000"]
     environment:
       LLM_MODE: ${LLM_MODE:-local}
       LLM_MODEL: ${LLM_MODEL:-}
@@ -19,7 +19,7 @@ services:
 
   frontend:
     build: ./frontend
-    ports: ["127.0.0.1:5173:8080"]
+    ports: ["127.0.0.1:${UI_PORT:-5173}:8080"]
     depends_on:
       backend: { condition: service_healthy }
 

@@ -202,3 +202,13 @@ Template:
 - **Evidence:** 207 passed, 0 failed. `verify_e2e.py`: 25 of 25 checks passed twice in a row, from a clean copy with a
   new Python environment and `npm ci`. `/discover` with 50 agents: scoring p95 13 to 17 ms, but the full request p95 was
   44 to 61 ms across runs, so the 50 ms goal is not always met end to end. The one-pager prints on one A4 page. Secret scan of all tracked files and history: clean.
+
+## Final check: Docker, on 28 Dec
+
+- **Used AI for:** checking every PRD row again from a fresh clone, now with Docker running.
+- **Closes the Section 7 gap:** both images build and start. `verify_e2e.py` passed 25 of 25 checks against the containers.
+  The three attack commands, a backend restart that kept its data, and all four UI tabs also worked.
+- **Got wrong or assumed wrongly:** the ports were fixed at 8000 and 5173. Another project on this PC already uses 8000,
+  so `docker compose up` would have failed here, and could for a judge too. Checking only the config file had not shown
+  it. Both ports can now be changed with `BACKEND_PORT` and `UI_PORT`, and the UI error no longer names a port.
+- **Still not checked:** the live AI model path with a real key.
