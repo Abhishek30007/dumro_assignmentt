@@ -1,132 +1,176 @@
 """Hosted demo entry point (Vercel). Local and Docker runs do not use this file.
 
 The normal app hands operator powers to its one local user. In public that would let any visitor stop or reset the
-demo for everyone, so here each browser gets its own private AgentMesh: own database, agents, keys and operator token.
-A visitor is the random `am_visitor` cookie that index.html sets.
+demo for everyone, so here each browser tab gets its own private AgentMesh.
 
-The host may run several server instances, and two HTTP requests from one page can reach different ones. A WebSocket
-stays on one instance, so the page sends every API call through a single socket (frontend/src/tunnel.ts). Data sits in
-that instance's temporary folder, so a visitor's network starts fresh when the host recycles it.
+The host runs several server instances, may send each request to a different one, and deletes their temporary files at
+will. So no instance is trusted to remember anything. After each change the page receives a snapshot of its network and
+a version number. An instance that does not hold that version answers `need_state`, and the page repeats the call with
+the snapshot (frontend/src/hosted.ts). If a snapshot cannot be read, the visitor gets a fresh network, not an error.
+
+A snapshot holds the throwaway keys of that visitor's own test agents. Changing it only affects their own copy.
+Work finishes before the answer is sent, because the host may freeze background threads afterwards.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
-import re
 import shutil
+import sqlite3
 import tempfile
 import threading
-import time
+import uuid
+import zlib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from fastapi import FastAPI
+from pydantic import BaseModel, ConfigDict, Field
 
-os.environ.setdefault("STEP_DELAY_MS", "900")
+os.environ["STEP_DELAY_MS"] = "0"
+from app import db, demo, pipeline  # noqa: E402
 from app.main import create_app  # noqa: E402
 
-MAX_VISITORS = 40
-MAX_IN_FLIGHT = 16
-MAX_MESSAGE_CHARS = 20_000
-SOCKET_LIFETIME_S = 270   # the host cuts sockets at 300 s; closing first keeps this instance, and its data, alive
-VISITOR_ID = re.compile(r"[0-9a-f]{32}")
+MAX_CACHED = 20
+MAX_STATE_CHARS = 4_000_000        # the host refuses bodies above 4.5 MB
+MAX_STATE_BYTES = 40_000_000       # after unpacking
 
 
 class Call(BaseModel):
     """One API call from the page."""
     model_config = ConfigDict(extra="forbid")
-    id: int
     method: Literal["GET", "POST"]
-    path: str = Field(pattern=r"^/[^/]")
+    path: str = Field(pattern=r"^/[^/]", max_length=2000)
     body: Any = None
     token: str | None = None
+    version: str | None = None
+    state: str | None = Field(None, max_length=MAX_STATE_CHARS)
 
 
 @dataclass
-class Visitor:
+class Network:
     data_dir: Path
-    app: FastAPI | None = None
-    sockets: int = 0
-    last_used: float = 0.0
+    app: FastAPI
+    token: str      # the visitor's operator token; stays the same when another instance restores the network
     lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: bool = False
 
-    def load(self) -> FastAPI:
-        with self.lock:   # two tabs may arrive together
-            if self.app is None:
-                self.app = create_app(self.data_dir)
-            return self.app
+    def request(self, call: Call) -> tuple[int, str]:
+        real = self.app.state.operator_token      # new each time the app is created, so it is swapped in here
+        headers = {"x-operator-token": real if call.token == self.token else call.token} if call.token else {}
+        path = "/runs?wait=true" if (call.method, call.path) == ("POST", "/runs") else call.path
+
+        async def go() -> httpx.Response:
+            transport = httpx.ASGITransport(self.app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost", timeout=None) as api:
+                return await api.request(call.method, path, json=call.body, headers=headers)
+        res = asyncio.run(go())
+        if call.method == "POST":
+            pipeline.resume_unfinished(self.app.state.pipeline)     # waits for runs a route left in the background
+        return res.status_code, res.text.replace(real, self.token) if path == "/operator/session" else res.text
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.app.state.keepalive.close()
+            shutil.rmtree(self.data_dir, ignore_errors=True)
 
 
-ROOT = Path(tempfile.mkdtemp(prefix="agentmesh-"))
-visitors: dict[str, Visitor] = {}   # only touched on the event loop
+def _tables(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
 
 
-def claim(visitor_id: str) -> Visitor | None:
-    """Find or add a visitor. At the limit, the longest-idle one is dropped; None if nobody is idle."""
-    if visitor_id not in visitors:
-        if len(visitors) >= MAX_VISITORS:
-            idle = [k for k, v in visitors.items() if not v.sockets]
-            if not idle:
-                return None
-            old = visitors.pop(min(idle, key=lambda k: visitors[k].last_used))
-            if old.app is not None:
-                old.app.state.keepalive.close()
-            shutil.rmtree(old.data_dir, ignore_errors=True)
-        visitors[visitor_id] = Visitor(Path(tempfile.mkdtemp(dir=ROOT)))
-    return visitors[visitor_id]
+def save(net: Network) -> str:
+    env = net.app.state.pipeline
+    conn = net.app.state.keepalive
+    state = {"token": net.token,
+             "tables": {t: [list(r) for r in conn.execute(f"SELECT * FROM {t}")] for t in _tables(conn)},
+             "keys": {p.stem: p.read_text(encoding="ascii") for p in env.keys_dir.glob("*.key")},
+             "behaviours": env.behaviours}
+    return base64.b64encode(zlib.compress(json.dumps(state).encode())).decode()
+
+
+def load(packed: str | None) -> Network:
+    """A network from a snapshot, or a new one that has already done its bootstrap runs."""
+    data_dir = Path(tempfile.mkdtemp(prefix="agentmesh-"))
+    try:
+        state: dict[str, Any] = {"token": uuid.uuid4().hex, "tables": {}, "keys": {}, "behaviours": {}}
+        if packed:
+            state = json.loads(zlib.decompressobj().decompress(base64.b64decode(packed), MAX_STATE_BYTES))
+        (data_dir / "keys").mkdir()
+        for name, key in state["keys"].items():
+            if not pipeline.KEY_FILE_NAME.fullmatch(name):
+                raise ValueError("bad key name")
+            (data_dir / "keys" / f"{name}.key").write_text(key, encoding="ascii")
+        conn = db.connect(data_dir / "agentmesh.db")
+        try:
+            db.init_schema(conn)
+            conn.execute("PRAGMA foreign_keys=OFF")     # tables are filled in name order
+            with db.transaction(conn):
+                for table in _tables(conn):             # table names come from our schema, never from the snapshot
+                    for row in state["tables"].get(table, []):
+                        conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+        finally:
+            conn.close()
+        app = create_app(data_dir, auto_resume=False)
+        app.state.pipeline.behaviours.update({k: str(v) for k, v in state["behaviours"].items()})
+        demo.bootstrap_if_empty(app.state.pipeline)
+        return Network(data_dir, app, str(state["token"]))
+    except Exception:
+        shutil.rmtree(data_dir, ignore_errors=True)
+        raise
+
+
+cache: OrderedDict[str, Network] = OrderedDict()    # version -> network, oldest use first
+cache_lock = threading.Lock()
+
+
+def remember(version: str, net: Network) -> None:
+    with cache_lock:
+        if net.closed:
+            return
+        same = cache.pop(version, None)     # two reads may have restored the same snapshot
+        cache[version] = net
+        old = [same] if same not in (None, net) else []
+        old += [cache.popitem(last=False)[1] for _ in range(len(cache) - MAX_CACHED)]
+    for o in old:
+        o.close()
 
 
 app = FastAPI(title="AgentMesh live demo", docs_url=None, redoc_url=None, openapi_url=None)
 
 
-@app.websocket("/api/tunnel")
-async def tunnel(ws: WebSocket, resume: bool = False) -> None:
-    """`resume` means the page is replacing an ageing socket: refuse unless this instance holds its network."""
-    visitor_id = ws.cookies.get("am_visitor", "")
-    origin_host = urlsplit(ws.headers.get("origin", "")).netloc
-    if not VISITOR_ID.fullmatch(visitor_id) or origin_host not in (ws.headers.get("host"),
-                                                                 ws.headers.get("x-forwarded-host")):
-        await ws.close(1008)
-        return
-    visitor = claim(visitor_id) if not resume or visitor_id in visitors else None
-    if visitor is None:
-        await ws.close(1013)
-        return
-    visitor.sockets += 1
-    tasks: set[asyncio.Task[None]] = set()
-    try:
-        await ws.accept()
-        transport = httpx.ASGITransport(await asyncio.to_thread(visitor.load), raise_app_exceptions=False)
-        async with httpx.AsyncClient(transport=transport, base_url="http://localhost", timeout=None) as api:
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
 
-            async def answer(call: Call) -> None:
-                res = await api.request(call.method, call.path, json=call.body,
-                                        headers={"x-operator-token": call.token} if call.token else {})
-                await ws.send_json({"id": call.id, "status": res.status_code, "body": res.text})
 
-            deadline = time.monotonic() + SOCKET_LIFETIME_S
-            while (left := deadline - time.monotonic()) > 0:
-                try:
-                    text = await asyncio.wait_for(ws.receive_text(), left)
-                except TimeoutError:
-                    break
-                if len(text) > MAX_MESSAGE_CHARS or len(tasks) >= MAX_IN_FLIGHT:
-                    break
-                task = asyncio.create_task(answer(Call.model_validate_json(text)))
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
-            if tasks:
-                await asyncio.wait(tasks, timeout=15)
-            await ws.close(1001)
-    except (WebSocketDisconnect, ValidationError, RuntimeError):   # RuntimeError: the page left mid-send
-        pass
-    finally:
-        for task in tasks:
-            task.cancel()
-        visitor.sockets -= 1
-        visitor.last_used = time.monotonic()
+@app.post("/api/call")
+def handle(call: Call) -> dict[str, Any]:
+    changes = call.method == "POST"
+    with cache_lock:    # a change takes the network out, so a repeated call starts from the page's snapshot again
+        net = (cache.pop if changes else cache.get)(call.version or "", None)
+    version = call.version if net else None
+    if net is None:
+        if call.version and not call.state:
+            return {"need_state": True}
+        try:
+            net = load(call.state)
+            version = call.version if call.state else None
+        except Exception:       # a damaged or outdated snapshot
+            net = load(None)
+    with net.lock:
+        if net.closed:      # dropped to make room just now
+            return {"need_state": True}
+        status, body = net.request(call)
+        fresh = changes or version is None
+        version = uuid.uuid4().hex if fresh else version
+        state = save(net) if fresh else None
+    remember(version, net)
+    return {"status": status, "body": body, "version": version, "state": state}

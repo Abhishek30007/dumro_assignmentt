@@ -1,4 +1,4 @@
-import { call, type Reply } from "./tunnel";
+import { call, type Reply } from "./hosted";
 
 // Types mirror the backend's JSON. Every number on screen comes from one of these calls.
 
