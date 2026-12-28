@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { get, type Agent, type Event, type Health, type Reputation, type RunSummary } from "./api";
-import { socketNumber } from "./tunnel";
 
 export type Network = {
   health: Health; agents: Agent[]; reputation: Reputation[]; runs: RunSummary[]; topics: Record<string, string>;
@@ -8,14 +7,13 @@ export type Network = {
 
 const KEEP = 1000;
 
-/** Live network state. New log events say when something changed; the numbers are then re-read from the API. */
+/** Live network state. The event stream says when something changed; the numbers are then re-read from the API. */
 export function useNetwork() {
   const [network, setNetwork] = useState<Network | null>(null);
   const [events, setEvents] = useState<Event[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-  const lastSeq = useRef(0);
-  const serverKey = useRef("");
+  const lastSeq = useRef<number | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -33,6 +31,7 @@ export function useNetwork() {
   }, []);
 
   useEffect(() => {
+    let socket: WebSocket | null = null;
     let timer = 0;
     let pending = 0;
     let closed = false;
@@ -41,43 +40,33 @@ export function useNetwork() {
       const health = await refresh();
       if (closed) return;
       if (!health) {
-        setConnected(false);
         timer = window.setTimeout(connect, 2000);
         return;
       }
-      if (serverKey.current !== health.server_public_key) {   // first load, or the host started a fresh network
-        serverKey.current = health.server_public_key;
-        lastSeq.current = Math.max(0, health.audit_seq - KEEP);
-        setEvents([]);
-      }
-      setConnected(true);
-      const current = socketNumber();
-
-      const poll = async () => {
-        let fresh: Event[];
-        try {
-          fresh = await get<Event[]>(`/audit?after_seq=${lastSeq.current}&limit=${KEEP}`);
-        } catch {
-          if (!closed) timer = window.setTimeout(connect, 500);
-          return;
-        }
-        if (closed) return;
-        if (socketNumber() !== current) return void connect();   // reopened, so check whose events these are
-        if (fresh.length) {
-          lastSeq.current = fresh[fresh.length - 1].seq;
-          setEvents((old) => [...old, ...fresh].slice(-KEEP));
-          // Many events arrive together; one refresh covers them.
-          if (!pending) pending = window.setTimeout(() => { pending = 0; void refresh(); }, 150);
-        }
-        timer = window.setTimeout(poll, 300);
+      // Reconnects continue from the last event seen, so none are missed.
+      lastSeq.current ??= Math.max(0, health.audit_seq - KEEP);
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      socket = new WebSocket(`${scheme}://${location.host}/api/ws/events?after_seq=${lastSeq.current}`);
+      socket.onopen = () => setConnected(true);
+      socket.onmessage = (m) => {
+        const event = JSON.parse(m.data) as Event;
+        if (event.seq <= lastSeq.current!) return;
+        lastSeq.current = event.seq;
+        setEvents((old) => [...old, event].slice(-KEEP));
+        // Many events arrive together; one refresh covers them.
+        if (!pending) pending = window.setTimeout(() => { pending = 0; void refresh(); }, 150);
       };
-      void poll();
+      socket.onclose = () => {
+        setConnected(false);
+        if (!closed) timer = window.setTimeout(connect, 1000);
+      };
     };
     void connect();
     return () => {
       closed = true;
       clearTimeout(timer);
       clearTimeout(pending);
+      socket?.close();
     };
   }, [refresh]);
 
