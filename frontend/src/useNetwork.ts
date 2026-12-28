@@ -44,6 +44,11 @@ export function useNetwork() {
         return;
       }
       // Reconnects continue from the last event seen, so none are missed.
+      // A shorter log means the hosted demo started a fresh network, so the old position no longer applies.
+      if (lastSeq.current !== null && health.audit_seq < lastSeq.current) {
+        lastSeq.current = null;
+        setEvents([]);
+      }
       lastSeq.current ??= Math.max(0, health.audit_seq - KEEP);
       const scheme = location.protocol === "https:" ? "wss" : "ws";
       socket = new WebSocket(`${scheme}://${location.host}/api/ws/events?after_seq=${lastSeq.current}`);
