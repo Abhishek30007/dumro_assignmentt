@@ -1,3 +1,5 @@
+import { call, type Reply } from "./tunnel";
+
 // Types mirror the backend's JSON. Every number on screen comes from one of these calls.
 
 export type Skill = { T: number; successes: number; penalties: number };
@@ -10,7 +12,7 @@ export type Agent = {
   granted_permissions: string[]; created_at: string;
 };
 export type Health = {
-  audit_seq: number; audit_head: string; kill_switch: "on" | "off"; llm_mode: string; llm_enabled: boolean;
+  server_public_key: string; audit_seq: number; audit_head: string; kill_switch: "on" | "off"; llm_mode: string; llm_enabled: boolean;
   params: { trust_threshold: number; eigentrust_anchor: number; bad_work_penalty: number };
 };
 export type Event = {
@@ -60,18 +62,16 @@ export type ChainReport = { ok: boolean; checked: number; head: string; broken_a
 export class ApiError extends Error {}
 
 async function request<T>(method: string, path: string, body?: unknown, token?: string): Promise<T> {
-  let res: Response;
+  let res: Reply;
   try {
-    res = await fetch(`/api${path}`, {
-      method,
-      headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(token ? { "X-Operator-Token": token } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    res = await call(method, path, body, token);
   } catch {
-    throw new ApiError("Cannot reach the backend. Check that it is running.");
+    throw new ApiError("Cannot reach the backend. Trying again.");
   }
-  if (res.ok) return res.json();
-  const detail = await res.json().then((j) => j.detail, () => null);
+  let json: any = null;
+  try { json = JSON.parse(res.body); } catch { /* not JSON: an unexpected server error */ }
+  if (res.status < 400) return json;
+  const detail = json?.detail;
   const text = typeof detail === "string" ? detail : detail?.reason ?? detail?.[0]?.msg;
   throw new ApiError(text ? `${text} (${res.status})` : `The backend answered ${res.status}. Check that it is running.`);
 }

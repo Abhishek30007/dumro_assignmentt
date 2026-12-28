@@ -2,8 +2,11 @@
 
 The normal app hands operator powers to its one local user. In public that would let any visitor stop or reset the
 demo for everyone, so here each browser gets its own private AgentMesh: own database, agents, keys and operator token.
-A visitor is the random `am_visitor` cookie that index.html sets. Data sits in the temporary folder of one server
-instance, so a visitor's network starts fresh when the host recycles that instance.
+A visitor is the random `am_visitor` cookie that index.html sets.
+
+The host may run several server instances, and two HTTP requests from one page can reach different ones. A WebSocket
+stays on one instance, so the page sends every API call through a single socket (frontend/src/tunnel.ts). Data sits in
+that instance's temporary folder, so a visitor's network starts fresh when the host recycles it.
 """
 
 from __future__ import annotations
@@ -16,90 +19,113 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI
-from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
-from starlette.types import Receive, Scope, Send
-from starlette.websockets import WebSocketClose
+import httpx
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 os.environ.setdefault("STEP_DELAY_MS", "900")
 from app.main import create_app  # noqa: E402
 
 MAX_VISITORS = 40
+MAX_IN_FLIGHT = 16
+MAX_MESSAGE_CHARS = 20_000
+SOCKET_LIFETIME_S = 270   # the host cuts sockets at 300 s; closing first keeps this instance, and its data, alive
 VISITOR_ID = re.compile(r"[0-9a-f]{32}")
+
+
+class Call(BaseModel):
+    """One API call from the page."""
+    model_config = ConfigDict(extra="forbid")
+    id: int
+    method: Literal["GET", "POST"]
+    path: str = Field(pattern=r"^/[^/]")
+    body: Any = None
+    token: str | None = None
 
 
 @dataclass
 class Visitor:
     data_dir: Path
     app: FastAPI | None = None
-    open_requests: int = 0
+    sockets: int = 0
     last_used: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def load(self) -> FastAPI:
-        with self.lock:   # the page's first requests arrive together
+        with self.lock:   # two tabs may arrive together
             if self.app is None:
                 self.app = create_app(self.data_dir)
             return self.app
 
 
-class PerVisitor:
-    """Sends each request to its visitor's own app. The visitor table is only touched on the event loop."""
+ROOT = Path(tempfile.mkdtemp(prefix="agentmesh-"))
+visitors: dict[str, Visitor] = {}   # only touched on the event loop
 
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.visitors: dict[str, Visitor] = {}
 
-    def claim(self, visitor_id: str) -> Visitor | None:
-        """Find or add a visitor. At the limit, the longest-idle one is dropped; None if nobody is idle."""
-        if visitor_id not in self.visitors:
-            if len(self.visitors) >= MAX_VISITORS:
-                idle = [k for k, v in self.visitors.items() if not v.open_requests]
-                if not idle:
-                    return None
-                old = self.visitors.pop(min(idle, key=lambda k: self.visitors[k].last_used))
-                if old.app is not None:
-                    old.app.state.keepalive.close()
-                shutil.rmtree(old.data_dir, ignore_errors=True)
-            self.visitors[visitor_id] = Visitor(Path(tempfile.mkdtemp(dir=self.root)))
-        return self.visitors[visitor_id]
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        headers = Headers(scope=scope)
-
-        async def refuse(status: int, reason: str) -> None:
-            reply = WebSocketClose(1008, reason) if scope["type"] == "websocket" else JSONResponse(
-                {"detail": reason}, status)
-            await reply(scope, receive, send)
-
-        try:
-            cookie = SimpleCookie(headers.get("cookie", "")).get("am_visitor")
-        except CookieError:
-            cookie = None
-        if cookie is None or not VISITOR_ID.fullmatch(cookie.value):
-            return await refuse(400, "open the demo page first; it needs cookies")
-        origin = headers.get("origin")
-        if origin and urlsplit(origin).netloc not in (headers.get("host"), headers.get("x-forwarded-host")):
-            return await refuse(403, "cross-site request refused")
-        visitor = self.claim(cookie.value)
-        if visitor is None:
-            return await refuse(503, "the live demo is full, try again in a few minutes")
-
-        # The app only answers to local names. The public name was checked above, so it is swapped here.
-        kept = [(k, v) for k, v in scope["headers"] if k not in (b"host", b"origin")]
-        visitor.open_requests += 1
-        try:
-            app = await asyncio.to_thread(visitor.load)
-            await app({**scope, "headers": [*kept, (b"host", b"localhost")]}, receive, send)
-        finally:
-            visitor.open_requests -= 1
-            visitor.last_used = time.monotonic()
+def claim(visitor_id: str) -> Visitor | None:
+    """Find or add a visitor. At the limit, the longest-idle one is dropped; None if nobody is idle."""
+    if visitor_id not in visitors:
+        if len(visitors) >= MAX_VISITORS:
+            idle = [k for k, v in visitors.items() if not v.sockets]
+            if not idle:
+                return None
+            old = visitors.pop(min(idle, key=lambda k: visitors[k].last_used))
+            if old.app is not None:
+                old.app.state.keepalive.close()
+            shutil.rmtree(old.data_dir, ignore_errors=True)
+        visitors[visitor_id] = Visitor(Path(tempfile.mkdtemp(dir=ROOT)))
+    return visitors[visitor_id]
 
 
 app = FastAPI(title="AgentMesh live demo", docs_url=None, redoc_url=None, openapi_url=None)
-app.mount("/api", PerVisitor(Path(tempfile.mkdtemp(prefix="agentmesh-"))))
+
+
+@app.websocket("/api/tunnel")
+async def tunnel(ws: WebSocket) -> None:
+    visitor_id = ws.cookies.get("am_visitor", "")
+    origin_host = urlsplit(ws.headers.get("origin", "")).netloc
+    if not VISITOR_ID.fullmatch(visitor_id) or origin_host not in (ws.headers.get("host"),
+                                                                 ws.headers.get("x-forwarded-host")):
+        await ws.close(1008)
+        return
+    visitor = claim(visitor_id)
+    if visitor is None:
+        await ws.close(1013)
+        return
+    visitor.sockets += 1
+    tasks: set[asyncio.Task[None]] = set()
+    try:
+        await ws.accept()
+        transport = httpx.ASGITransport(await asyncio.to_thread(visitor.load), raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost", timeout=None) as api:
+
+            async def answer(call: Call) -> None:
+                res = await api.request(call.method, call.path, json=call.body,
+                                        headers={"x-operator-token": call.token} if call.token else {})
+                await ws.send_json({"id": call.id, "status": res.status_code, "body": res.text})
+
+            deadline = time.monotonic() + SOCKET_LIFETIME_S
+            while (left := deadline - time.monotonic()) > 0:
+                try:
+                    text = await asyncio.wait_for(ws.receive_text(), left)
+                except TimeoutError:
+                    break
+                if len(text) > MAX_MESSAGE_CHARS or len(tasks) >= MAX_IN_FLIGHT:
+                    break
+                task = asyncio.create_task(answer(Call.model_validate_json(text)))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+            if tasks:
+                await asyncio.wait(tasks, timeout=15)
+            await ws.close(1001)
+    except (WebSocketDisconnect, ValidationError, RuntimeError):   # RuntimeError: the page left mid-send
+        pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        visitor.sockets -= 1
+        visitor.last_used = time.monotonic()
