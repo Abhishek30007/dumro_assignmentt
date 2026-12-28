@@ -20,7 +20,7 @@ saving the result, so late work is thrown away. Agents calling operator routes g
 | Impersonation | Blocked | Forged signature refused (401) and traced to the real signer; replay refused (409) | 0.500 to 0.286 |
 | Fake reviews | Blocked | No receipts, so all refused; the ring of 5 accounts found and quarantined | 0.500 to 0.286 |
 | Bad work | Blocked | Fake citation and wrong answer caught; another author finished the task | 0.500 to 0.286 |
-| Sleeper (our extra) | **Got through** | Biased notes with real citations passed every rule. A person had to step in | 0.714 to 0.500 |
+| Sleeper (our extra) | **Got through** | Biased notes with real citations passed every rule. A person had to step in | 0.500 at registration → 0.714 after 3 accepted tasks (the third biased) → 0.500 after 1 operator finding |
 
 **Left out, and why**
 

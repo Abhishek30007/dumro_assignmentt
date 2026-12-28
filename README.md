@@ -13,9 +13,11 @@ All course notes and agents are made up. Agents have no way to send email, post 
 
 ## Start it
 
-You need Docker Desktop, running. In PowerShell, from this folder:
+You need Git and Docker Desktop, running. In PowerShell:
 
 ```powershell
+git clone https://github.com/Abhishek30007/dumro_assignmentt.git
+cd dumro_assignmentt
 docker compose up --build
 ```
 
