@@ -85,14 +85,15 @@ app = FastAPI(title="AgentMesh live demo", docs_url=None, redoc_url=None, openap
 
 
 @app.websocket("/api/tunnel")
-async def tunnel(ws: WebSocket) -> None:
+async def tunnel(ws: WebSocket, resume: bool = False) -> None:
+    """`resume` means the page is replacing an ageing socket: refuse unless this instance holds its network."""
     visitor_id = ws.cookies.get("am_visitor", "")
     origin_host = urlsplit(ws.headers.get("origin", "")).netloc
     if not VISITOR_ID.fullmatch(visitor_id) or origin_host not in (ws.headers.get("host"),
                                                                  ws.headers.get("x-forwarded-host")):
         await ws.close(1008)
         return
-    visitor = claim(visitor_id)
+    visitor = claim(visitor_id) if not resume or visitor_id in visitors else None
     if visitor is None:
         await ws.close(1013)
         return
